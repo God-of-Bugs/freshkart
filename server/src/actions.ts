@@ -1,0 +1,690 @@
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { privileged } from "@space/privileged";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import * as schema from "./schema";
+
+function hashPw(pw: string): string {
+  let h = 5381;
+  const s = "fk-salt:" + pw;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return "h" + (h >>> 0).toString(36) + ":" + pw.length;
+}
+
+const availabilityEnum = z.enum(["in_stock", "low_stock", "out_of_stock"]);
+type Availability = z.infer<typeof availabilityEnum>;
+function productAvailability(stock: number): Availability { return stock <= 0 ? "out_of_stock" : stock <= 30 ? "low_stock" : "in_stock"; }
+function storeAvailability(qty: number): Availability { return qty <= 0 ? "out_of_stock" : qty <= 5 ? "low_stock" : "in_stock"; }
+
+const productOut = z.object({
+  id: z.number(), name: z.string(), brand: z.string(), description: z.string(),
+  category: z.string(), price: z.number(), mrp: z.number(), unit: z.string(),
+  stock: z.number(), rating: z.number(), imageSlug: z.string(),
+  isVeg: z.boolean(), featured: z.boolean(),
+  availability: availabilityEnum,
+  // Availability at the store serving the signed-in customer's own city.
+  // Null when the customer has not set a city yet.
+  localQty: z.number().nullable(), localStoreName: z.string(),
+});
+type ProductRow = typeof schema.products.$inferSelect;
+function toProduct(r: ProductRow, local?: { qty: number; storeName: string } | null) {
+  return {
+    id: r.id, name: r.name, brand: r.brand, description: r.description, category: r.category,
+    price: r.price, mrp: r.mrp, unit: r.unit, stock: r.stock, rating: r.rating, imageSlug: r.imageSlug,
+    isVeg: r.isVeg === 1, featured: r.featured === 1,
+    availability: local ? storeAvailability(local.qty) : productAvailability(r.stock),
+    localQty: local ? local.qty : null, localStoreName: local?.storeName ?? "",
+  };
+}
+
+// Finds the store serving a city name (case-insensitive), or null.
+function storeForCity<T extends { city: string }>(stores: T[], city: string): T | null {
+  const c = city.trim().toLowerCase();
+  if (!c) return null;
+  return stores.find((s) => s.city.trim().toLowerCase() === c) ?? null;
+}
+
+// productId -> qty at one specific store
+async function localStockMap(ctx: Ctx, storeId: number): Promise<Map<number, number>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.storeStock).where(eq(schema.storeStock.storeId, storeId));
+  return new Map(rows.map((r) => [r.productId, r.qty]));
+}
+
+// The store's own fulfilment locations. Coordinates are approximate area
+// centroids kept for the future availability tracker (not live tracking yet).
+const STORES: Array<{ name: string; area: string; city: string; address: string; lat: number; lng: number }> = [
+  { name: "FreshKart Mega Store", area: "Andheri West", city: "Mumbai", address: "Linking Road, Andheri West, Mumbai 400053", lat: 19.1364, lng: 72.8296 },
+  { name: "FreshKart City Center", area: "Koramangala", city: "Bengaluru", address: "80 Feet Road, Koramangala, Bengaluru 560034", lat: 12.9352, lng: 77.6245 },
+  { name: "FreshKart Green Park", area: "Green Park", city: "New Delhi", address: "Green Park Main Market, New Delhi 110016", lat: 28.5679, lng: 77.2095 },
+  { name: "FreshKart Lake Town", area: "Salt Lake", city: "Kolkata", address: "Sector V, Salt Lake, Kolkata 700091", lat: 22.58, lng: 88.42 },
+];
+
+// Deterministically split a product's total stock across stores (sum stays
+// equal to the total). Roughly one store per product ends up out of stock so
+// per-store availability data is meaningful for the future tracker.
+function distributeStock(productId: number, total: number, storeCount: number): number[] {
+  if (storeCount <= 0) return [];
+  const weights = Array.from({ length: storeCount }, (_, i) => ((productId * 3 + i * 5) % 4) + 1);
+  const sumW = weights.reduce((a, b) => a + b, 0);
+  const qtys = weights.map((w) => Math.floor((total * w) / sumW));
+  let remainder = total - qtys.reduce((a, b) => a + b, 0);
+  for (let i = 0; remainder > 0; i = (i + 1) % storeCount) { qtys[i] = (qtys[i] ?? 0) + 1; remainder--; }
+  if (storeCount > 1 && total >= 8) {
+    const zeroIdx = productId % storeCount;
+    const moved = qtys[zeroIdx] ?? 0;
+    if (moved > 0) { qtys[zeroIdx] = 0; qtys[(zeroIdx + 1) % storeCount] = (qtys[(zeroIdx + 1) % storeCount] ?? 0) + moved; }
+  }
+  return qtys;
+}
+
+async function ensureStores(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  let stores = await db.select().from(schema.stores).orderBy(asc(schema.stores.id));
+  if (stores.length === 0) {
+    await db.insert(schema.stores).values(STORES);
+    stores = await db.select().from(schema.stores).orderBy(asc(schema.stores.id));
+  }
+  return stores;
+}
+
+// (Re)build the per-store stock rows for one product from its total stock.
+async function syncStoreStock(ctx: Ctx, productId: number, total: number) {
+  const db = ctx.db<typeof schema>();
+  const stores = await ensureStores(ctx);
+  await db.delete(schema.storeStock).where(eq(schema.storeStock.productId, productId));
+  const qtys = distributeStock(productId, total, stores.length);
+  for (let i = 0; i < stores.length; i++) {
+    const st = stores[i]; if (!st) continue;
+    const qty = qtys[i] ?? 0;
+    await db.insert(schema.storeStock).values({ productId, storeId: st.id, qty, status: storeAvailability(qty) });
+  }
+}
+
+// Seeds per-store stock rows for every product that has none yet.
+async function ensureStoreStock(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select({ id: schema.storeStock.id }).from(schema.storeStock).limit(1);
+  if (existing.length > 0) return;
+  const prods = await db.select().from(schema.products);
+  for (const prod of prods) await syncStoreStock(ctx, prod.id, prod.stock);
+}
+
+
+
+const CATALOG: Array<{ name: string; brand: string; description: string; category: string; price: number; mrp: number; unit: string; stock: number; rating: number; imageSlug: string; isVeg: boolean; featured: boolean }> = [
+  { name: "Robusta Banana", brand: "FreshKart Farms", description: "Naturally ripened, sweet and energy-packed bananas. Perfect for breakfast, shakes and snacking.", category: "Fruits & Vegetables", price: 58, mrp: 72, unit: "1 dozen", stock: 120, rating: 4.6, imageSlug: "banana", isVeg: true, featured: true },
+  { name: "Shimla Apple", brand: "FreshKart Farms", description: "Crisp, juicy Himachali apples, hand-picked and wax-free. Rich in fibre and Vitamin C.", category: "Fruits & Vegetables", price: 179, mrp: 220, unit: "1 kg", stock: 80, rating: 4.7, imageSlug: "apple", isVeg: true, featured: true },
+  { name: "Alphonso Mango", brand: "Ratnagiri Orchards", description: "The king of mangoes — fragrant, saffron-fleshed Alphonso from Ratnagiri. Seasonal special.", category: "Fruits & Vegetables", price: 499, mrp: 650, unit: "1 kg", stock: 40, rating: 4.9, imageSlug: "mango", isVeg: true, featured: true },
+  { name: "Desi Tomato", brand: "FreshKart Farms", description: "Tangy, firm desi tomatoes — the base of every great curry, rasam and salad.", category: "Fruits & Vegetables", price: 32, mrp: 45, unit: "500 g", stock: 150, rating: 4.4, imageSlug: "tomato", isVeg: true, featured: false },
+  { name: "Red Onion", brand: "Nashik Fresh", description: "Pungent Nashik onions with tight skins and long shelf life. Kitchen essential.", category: "Fruits & Vegetables", price: 38, mrp: 52, unit: "1 kg", stock: 200, rating: 4.3, imageSlug: "onion", isVeg: true, featured: false },
+  { name: "Pahadi Potato", brand: "FreshKart Farms", description: "Firm, low-moisture potatoes — great for fries, aloo paratha and roasting.", category: "Fruits & Vegetables", price: 29, mrp: 40, unit: "1 kg", stock: 220, rating: 4.4, imageSlug: "potato", isVeg: true, featured: false },
+  { name: "Ooty Carrot", brand: "Nilgiri Fresh", description: "Sweet, crunchy Ooty carrots. Ideal for gajar halwa, juices and salads.", category: "Fruits & Vegetables", price: 46, mrp: 60, unit: "500 g", stock: 90, rating: 4.5, imageSlug: "carrot", isVeg: true, featured: false },
+  { name: "Baby Spinach (Palak)", brand: "FreshKart Farms", description: "Tender baby spinach leaves, triple-washed. For palak paneer, smoothies and salads.", category: "Fruits & Vegetables", price: 35, mrp: 48, unit: "200 g", stock: 110, rating: 4.5, imageSlug: "spinach", isVeg: true, featured: false },
+  { name: "Farm Fresh Veg Basket", brand: "FreshKart Farms", description: "A curated 5 kg basket of seasonal vegetables — tomato, onion, potato, carrot, beans and more.", category: "Fruits & Vegetables", price: 349, mrp: 499, unit: "5 kg basket", stock: 30, rating: 4.8, imageSlug: "hero", isVeg: true, featured: true },
+  { name: "Full Cream Milk", brand: "Dairy Pure", description: "Farm-fresh full cream milk, pasteurised and chilled. No powder, no preservatives.", category: "Dairy & Eggs", price: 33, mrp: 36, unit: "500 ml", stock: 180, rating: 4.7, imageSlug: "milk", isVeg: true, featured: true },
+  { name: "Farm Brown Eggs", brand: "Happy Hen", description: "Protein-rich brown eggs from free-range hens. Tray of 12, candle-checked for freshness.", category: "Dairy & Eggs", price: 96, mrp: 120, unit: "12 pcs", stock: 140, rating: 4.6, imageSlug: "eggs", isVeg: false, featured: true },
+  { name: "Processed Cheese Block", brand: "Dairy Pure", description: "Creamy cheese block that melts beautifully — for pizza, sandwiches and pasta.", category: "Dairy & Eggs", price: 125, mrp: 145, unit: "200 g", stock: 75, rating: 4.5, imageSlug: "cheese", isVeg: true, featured: false },
+  { name: "Fresh Curd Cup", brand: "Dairy Pure", description: "Thick, creamy set curd with live cultures. Perfect with rice, paratha or raita.", category: "Dairy & Eggs", price: 35, mrp: 42, unit: "400 g", stock: 130, rating: 4.6, imageSlug: "curd", isVeg: true, featured: false },
+  { name: "Malai Paneer", brand: "Dairy Pure", description: "Soft, fresh malai paneer that holds shape in gravies and crumbles perfectly for bhurji.", category: "Dairy & Eggs", price: 110, mrp: 135, unit: "200 g", stock: 85, rating: 4.7, imageSlug: "paneer", isVeg: true, featured: true },
+  { name: "White Butter", brand: "Dairy Pure", description: "Rich, creamy white butter — the soul of dal makhani, parathas and baking.", category: "Dairy & Eggs", price: 58, mrp: 68, unit: "100 g", stock: 160, rating: 4.6, imageSlug: "butter", isVeg: true, featured: false },
+  { name: "Whole Wheat Bread", brand: "BakeHouse", description: "Freshly baked 100% whole wheat bread, soft crumb, no refined flour (maida-free).", category: "Bakery", price: 45, mrp: 55, unit: "400 g loaf", stock: 70, rating: 4.4, imageSlug: "bread", isVeg: true, featured: false },
+  { name: "Choco Chip Cookies", brand: "BakeHouse", description: "Buttery cookies loaded with dark chocolate chips. Baked fresh every morning.", category: "Bakery", price: 85, mrp: 110, unit: "300 g", stock: 95, rating: 4.7, imageSlug: "cookies", isVeg: true, featured: true },
+  { name: "Premium Basmati Rice", brand: "GrainKing", description: "Long-grain aged basmati that cooks fluffy and aromatic — biryani-grade quality.", category: "Atta, Rice & Dal", price: 549, mrp: 699, unit: "5 kg", stock: 60, rating: 4.8, imageSlug: "rice", isVeg: true, featured: true },
+  { name: "Whole Wheat Atta", brand: "GrainKing", description: "Chakki-ground whole wheat atta for soft, puffed rotis. Stone-ground, fibre-rich.", category: "Atta, Rice & Dal", price: 425, mrp: 510, unit: "10 kg", stock: 55, rating: 4.6, imageSlug: "flour", isVeg: true, featured: false },
+  { name: "Classic Salted Chips", brand: "Crunchy Co.", description: "Golden, crispy potato chips with a light salt seasoning. Family party pack.", category: "Snacks", price: 60, mrp: 80, unit: "150 g", stock: 175, rating: 4.3, imageSlug: "chips", isVeg: true, featured: false },
+  { name: "Cold-Pressed Orange Juice", brand: "Pressery Fresh", description: "100% orange juice, cold-pressed, no added sugar or concentrate. Chilled delivery.", category: "Beverages", price: 120, mrp: 150, unit: "1 L", stock: 65, rating: 4.6, imageSlug: "juice", isVeg: true, featured: true },
+  { name: "Arabica Coffee Powder", brand: "Coorg Estates", description: "Single-estate Coorg arabica, medium-roast, freshly ground for filter coffee and espresso.", category: "Beverages", price: 299, mrp: 399, unit: "250 g", stock: 50, rating: 4.8, imageSlug: "coffee", isVeg: true, featured: false },
+  { name: "Assam Premium Tea", brand: "Garden Fresh", description: "Bold, malty Assam CTC tea leaves for a strong kadak chai, every morning.", category: "Beverages", price: 210, mrp: 260, unit: "500 g", stock: 80, rating: 4.7, imageSlug: "tea", isVeg: true, featured: false },
+  { name: "Raw Organic Honey", brand: "Forest Gold", description: "Unprocessed raw honey from forest apiaries. No added sugar, NMR-tested purity.", category: "Atta, Rice & Dal", price: 349, mrp: 450, unit: "500 g", stock: 45, rating: 4.8, imageSlug: "honey", isVeg: true, featured: true },
+];
+
+async function ensureSeed(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select({ id: schema.products.id }).from(schema.products).limit(1);
+  if (existing.length === 0) {
+    await db.insert(schema.products).values(CATALOG.map((p) => ({ ...p, isVeg: p.isVeg ? 1 : 0, featured: p.featured ? 1 : 0 })));
+  }
+  await ensureStores(ctx);
+  await ensureStoreStock(ctx);
+}
+
+const cartLine = z.object({ productId: z.number(), name: z.string(), price: z.number(), mrp: z.number(), unit: z.string(), imageSlug: z.string(), qty: z.number(), stock: z.number() });
+const orderOut = z.object({
+  id: z.number(), customerName: z.string(), phone: z.string(), address: z.string(),
+  paymentMethod: z.string(), paymentStatus: z.string(), paymentRef: z.string(), slot: z.string(), total: z.number(), status: z.string(), createdAt: z.string(),
+  items: z.array(z.object({ name: z.string(), price: z.number(), qty: z.number(), unit: z.string() })),
+});
+type OrderRow = typeof schema.orders.$inferSelect;
+async function toOrder(ctx: Ctx, o: OrderRow) {
+  const db = ctx.db<typeof schema>();
+  const items = await db.select().from(schema.orderItems).where(eq(schema.orderItems.orderId, o.id));
+  return {
+    id: o.id, customerName: o.customerName, phone: o.phone, address: o.address,
+    paymentMethod: o.paymentMethod, paymentStatus: o.paymentStatus, paymentRef: o.paymentRef,
+    slot: o.slot, total: o.total, status: o.status, createdAt: o.createdAt.toISOString(),
+    items: items.map((i) => ({ name: i.name, price: i.price, qty: i.qty, unit: i.unit })),
+  };
+}
+
+function luhnValid(digits: string): boolean {
+  let sum = 0; let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = digits.charCodeAt(i) - 48;
+    if (d < 0 || d > 9) return false;
+    if (alt) { d *= 2; if (d > 9) d -= 9; }
+    sum += d; alt = !alt;
+  }
+  return digits.length >= 13 && sum % 10 === 0;
+}
+
+export const Actions = {
+  seedCatalog: defineAction({
+    description: "Seeds the starter grocery catalog if the products table is empty.",
+    request: z.object({}),
+    response: z.object({ seeded: z.boolean(), count: z.number() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const before = await db.select({ id: schema.products.id }).from(schema.products);
+      await ensureSeed(ctx);
+      const after = await db.select({ id: schema.products.id }).from(schema.products);
+      ctx.invalidateQueries();
+      return { seeded: before.length === 0, count: after.length };
+    },
+  }),
+
+  listProducts: defineAction({
+    description: "Lists products with optional search, category, veg-only filter and sorting. When a city is given, availability is reported for that city's store only.",
+    request: z.object({
+      search: z.string().max(100).default(""),
+      category: z.string().max(60).default("All"),
+      vegOnly: z.boolean().default(false),
+      sort: z.enum(["popular", "priceLow", "priceHigh", "rating", "discount"]).default("popular"),
+      city: z.string().max(60).default(""),
+    }),
+    response: z.object({ products: z.array(productOut), categories: z.array(z.string()) }),
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      let rows = await db.select().from(schema.products).orderBy(desc(schema.products.featured), asc(schema.products.name));
+      const categories = ["All", ...Array.from(new Set(rows.map((r) => r.category)))];
+      if (args.category !== "All") rows = rows.filter((r) => r.category === args.category);
+      if (args.vegOnly) rows = rows.filter((r) => r.isVeg === 1);
+      const q = args.search.trim().toLowerCase();
+      if (q) rows = rows.filter((r) => (r.name + " " + r.brand + " " + r.category).toLowerCase().includes(q));
+      if (args.sort === "priceLow") rows.sort((a, b) => a.price - b.price);
+      if (args.sort === "priceHigh") rows.sort((a, b) => b.price - a.price);
+      if (args.sort === "rating") rows.sort((a, b) => b.rating - a.rating);
+      if (args.sort === "discount") rows.sort((a, b) => (b.mrp - b.price) / b.mrp - (a.mrp - a.price) / a.mrp);
+      const stores = await ensureStores(ctx);
+      const localStore = storeForCity(stores, args.city);
+      const localMap = localStore ? await localStockMap(ctx, localStore.id) : null;
+      return {
+        products: rows.map((r) => toProduct(r, localStore && localMap ? { qty: localMap.get(r.id) ?? 0, storeName: localStore.name } : null)),
+        categories,
+      };
+    },
+  }),
+
+  getProduct: defineAction({
+    description: "Returns one product by id plus related products. Availability is reported only for the store serving the customer's own city.",
+    request: z.object({ id: z.number().int().positive(), city: z.string().max(60).default("") }),
+    response: z.object({
+      product: productOut.nullable(), related: z.array(productOut),
+      localAvailability: z.object({ storeName: z.string(), area: z.string(), city: z.string(), qty: z.number(), status: availabilityEnum }).nullable(),
+    }),
+    async handler(ctx, args) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.products).where(eq(schema.products.id, args.id)).limit(1);
+      const p = rows[0];
+      if (!p) return { product: null, related: [], localAvailability: null };
+      const rel = await db.select().from(schema.products).where(eq(schema.products.category, p.category)).limit(9);
+      const stores = await ensureStores(ctx);
+      const localStore = storeForCity(stores, args.city);
+      const localMap = localStore ? await localStockMap(ctx, localStore.id) : null;
+      const localFor = (r: ProductRow) => (localStore && localMap ? { qty: localMap.get(r.id) ?? 0, storeName: localStore.name } : null);
+      const localQty = localMap ? (localMap.get(p.id) ?? 0) : null;
+      return {
+        product: toProduct(p, localFor(p)),
+        related: rel.filter((r) => r.id !== p.id).slice(0, 4).map((r) => toProduct(r, localFor(r))),
+        localAvailability: localStore && localQty !== null
+          ? { storeName: localStore.name, area: localStore.area, city: localStore.city, qty: localQty, status: storeAvailability(localQty) }
+          : null,
+      };
+    },
+  }),
+
+  requestOtp: defineAction({
+    description: "Generates a 6-digit one-time login code for an email address and emails it straight to that address from the server, via the store owner's connected Gmail account — no background task or owner-side request is involved. The code itself is never returned to the caller. Valid for 10 minutes.",
+    request: z.object({ email: z.string().trim().email().max(120), name: z.string().trim().max(60).default("") }),
+    response: z.object({ ok: z.boolean(), needsName: z.boolean(), expiresInMinutes: z.number(), message: z.string() }),
+    privileged: [privileged.sendOtpEmail],
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.toLowerCase();
+      const existing = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      if (existing.length === 0 && args.name.trim().length < 2) {
+        return { ok: false, needsName: true, expiresInMinutes: 0, message: "This email is not registered yet. Please enter your name so we can create your account." };
+      }
+      // Keep still-valid earlier codes working: email delivery can be slow,
+      // and if the customer taps "Resend", the first email may still arrive
+      // afterwards — invalidating it made a correct code look "incorrect".
+      // Only expired codes are cleared, and at most 2 earlier codes stay live.
+      const prior = await db.select().from(schema.otpCodes).where(eq(schema.otpCodes.email, email)).orderBy(desc(schema.otpCodes.id));
+      const nowMs = Date.now();
+      const stillValid = prior.filter((r) => r.expiresAt.getTime() >= nowMs);
+      for (const r of prior) {
+        if (r.expiresAt.getTime() < nowMs || stillValid.indexOf(r) >= 2) {
+          await db.delete(schema.otpCodes).where(eq(schema.otpCodes.id, r.id));
+        }
+      }
+      const code = String(Math.floor(100000 + Math.random() * 900000));
+      await db.insert(schema.otpCodes).values({
+        email, codeHash: hashPw("otp:" + code), name: args.name.trim(),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+      });
+      // Deliver the code to the customer's inbox directly from the server
+      // through the owner's connected Gmail account. The code never appears
+      // in this action's response, so only someone who controls the inbox
+      // can sign in. This used to go through a spawned agent task, which
+      // surfaced as a request on the owner's side before every code could
+      // be sent — the owner asked for that step to be removed. The agent
+      // task remains only as a fallback if the direct send cannot run.
+      let emailed = false;
+      try {
+        const res = await ctx.executePrivileged(privileged.sendOtpEmail, { to: email, code });
+        emailed = res.sent;
+      } catch {
+        emailed = false;
+      }
+      if (!emailed) {
+        await ctx.agent.spawnTask(
+          `Send a FreshKart login email now. Steps: (1) Read the Gmail connector doc at /opt/hatch/connectors/gmail/CONNECTOR.md and follow it. (2) Using the connected Gmail account, send an email TO ${email} with subject "Your FreshKart login code" and body: "Your FreshKart one-time login code is ${code}. It is valid for 10 minutes. If you did not request this code, you can ignore this email." (3) If Gmail is not connected or the send fails, do not retry more than once; instead post one short message in the main chat telling the store owner that the login code for ${email} could not be emailed because Gmail is unavailable. Do not put the code itself in any chat message.`,
+          { dedupeKey: "otp-email:" + email + ":" + code },
+        );
+      }
+      return { ok: true, needsName: false, expiresInMinutes: 10, message: emailed ? "Your 6-digit login code has been emailed to " + email + "." : "Your 6-digit login code is on its way to " + email + "." };
+    },
+  }),
+
+  verifyOtp: defineAction({
+    description: "Verifies a one-time login code and returns the signed-in customer, creating the account on first login.",
+    request: z.object({ email: z.string().trim().email().max(120), code: z.string().trim().length(6) }),
+    response: z.object({ ok: z.boolean(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const email = args.email.toLowerCase();
+      const fail = { ok: false, userId: 0, name: "", email, phone: "", address: "", city: "", message: "" };
+      // A customer may hold more than one live code (original + resend), and
+      // either email may be the one they read — accept any unexpired code.
+      const rows = await db.select().from(schema.otpCodes).where(eq(schema.otpCodes.email, email)).orderBy(desc(schema.otpCodes.id)).limit(5);
+      const nowMs = Date.now();
+      const active = rows.filter((r) => r.expiresAt.getTime() >= nowMs);
+      if (rows.length > 0 && active.length === 0) { await db.delete(schema.otpCodes).where(eq(schema.otpCodes.email, email)); return { ...fail, message: "This code has expired. Please request a new one." }; }
+      if (active.length === 0) return { ...fail, message: "No code was requested for this email. Please request a new code." };
+      const match = active.find((r) => r.codeHash === hashPw("otp:" + args.code));
+      if (!match) {
+        const latest = active[0];
+        if (!latest) return { ...fail, message: "No code was requested for this email. Please request a new code." };
+        if (latest.attempts >= 5) { await db.delete(schema.otpCodes).where(eq(schema.otpCodes.id, latest.id)); return { ...fail, message: "Too many incorrect attempts. Please request a new code." }; }
+        await db.update(schema.otpCodes).set({ attempts: latest.attempts + 1 }).where(eq(schema.otpCodes.id, latest.id));
+        return { ...fail, message: "Incorrect code. Please check and try again." };
+      }
+      const otp = match;
+      await db.delete(schema.otpCodes).where(eq(schema.otpCodes.email, email));
+      const users = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      let u = users[0];
+      if (!u) {
+        const res = await db.insert(schema.users).values({ name: otp.name || "Customer", email, passwordHash: "", phone: "", address: "", city: "" }).returning();
+        u = res[0];
+      }
+      if (!u) return { ...fail, message: "Something went wrong. Please try again." };
+      ctx.invalidateQueries();
+      return { ok: true, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city, message: "Welcome, " + u.name + "!" };
+    },
+  }),
+
+  mergeGuestData: defineAction({
+    description: "Moves a guest session's cart and wishlist into the signed-in customer's account right after login, merging quantities and skipping duplicates, so items added before sign-in are not lost.",
+    request: z.object({ guestKey: z.string().min(1).max(120), userKey: z.string().min(1).max(120) }),
+    response: z.object({ ok: z.boolean(), movedCart: z.number(), movedWishlist: z.number() }),
+    async handler(ctx, args) {
+      if (args.guestKey === args.userKey || !args.guestKey.startsWith("guest:")) return { ok: true, movedCart: 0, movedWishlist: 0 };
+      const db = ctx.db<typeof schema>();
+      let movedCart = 0;
+      const guestCart = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, args.guestKey));
+      for (const g of guestCart) {
+        const own = await db.select().from(schema.cartItems).where(and(eq(schema.cartItems.userKey, args.userKey), eq(schema.cartItems.productId, g.productId))).limit(1);
+        if (own[0]) await db.update(schema.cartItems).set({ qty: Math.min(20, own[0].qty + g.qty) }).where(eq(schema.cartItems.id, own[0].id));
+        else await db.insert(schema.cartItems).values({ userKey: args.userKey, productId: g.productId, qty: g.qty });
+        await db.delete(schema.cartItems).where(eq(schema.cartItems.id, g.id));
+        movedCart++;
+      }
+      let movedWishlist = 0;
+      const guestWish = await db.select().from(schema.wishlistItems).where(eq(schema.wishlistItems.userKey, args.guestKey));
+      for (const g of guestWish) {
+        const own = await db.select().from(schema.wishlistItems).where(and(eq(schema.wishlistItems.userKey, args.userKey), eq(schema.wishlistItems.productId, g.productId))).limit(1);
+        if (!own[0]) { await db.insert(schema.wishlistItems).values({ userKey: args.userKey, productId: g.productId }); movedWishlist++; }
+        await db.delete(schema.wishlistItems).where(eq(schema.wishlistItems.id, g.id));
+      }
+      if (movedCart > 0 || movedWishlist > 0) ctx.invalidateQueries();
+      return { ok: true, movedCart, movedWishlist };
+    },
+  }),
+
+  updateProfile: defineAction({
+    description: "Updates a customer's saved phone, delivery address and city. The city decides which store's availability the customer sees.",
+    request: z.object({ userId: z.number().int().positive(), phone: z.string().trim().max(15), address: z.string().trim().max(300), city: z.string().trim().max(60).default("") }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.users).set({ phone: args.phone, address: args.address, city: args.city }).where(eq(schema.users.id, args.userId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getCart: defineAction({
+    description: "Returns the cart lines, totals and savings for a user key.",
+    request: z.object({ userKey: z.string().min(1).max(120) }),
+    response: z.object({ lines: z.array(cartLine), subtotal: z.number(), mrpTotal: z.number(), itemCount: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const items = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, args.userKey));
+      if (items.length === 0) return { lines: [], subtotal: 0, mrpTotal: 0, itemCount: 0 };
+      const prods = await db.select().from(schema.products).where(inArray(schema.products.id, items.map((i) => i.productId)));
+      const byId = new Map(prods.map((p) => [p.id, p]));
+      const lines = items.flatMap((i) => { const p = byId.get(i.productId); return p ? [{ productId: p.id, name: p.name, price: p.price, mrp: p.mrp, unit: p.unit, imageSlug: p.imageSlug, qty: i.qty, stock: p.stock }] : []; });
+      return { lines, subtotal: lines.reduce((s, l) => s + l.price * l.qty, 0), mrpTotal: lines.reduce((s, l) => s + l.mrp * l.qty, 0), itemCount: lines.reduce((s, l) => s + l.qty, 0) };
+    },
+  }),
+
+  setCartQty: defineAction({
+    description: "Sets the quantity of a product in the cart (0 removes it).",
+    request: z.object({ userKey: z.string().min(1).max(120), productId: z.number().int().positive(), qty: z.number().int().min(0).max(20) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.cartItems).where(and(eq(schema.cartItems.userKey, args.userKey), eq(schema.cartItems.productId, args.productId))).limit(1);
+      if (args.qty === 0) {
+        if (existing[0]) await db.delete(schema.cartItems).where(eq(schema.cartItems.id, existing[0].id));
+      } else if (existing[0]) {
+        await db.update(schema.cartItems).set({ qty: args.qty }).where(eq(schema.cartItems.id, existing[0].id));
+      } else {
+        await db.insert(schema.cartItems).values({ userKey: args.userKey, productId: args.productId, qty: args.qty });
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  clearCart: defineAction({
+    description: "Empties the cart for a user key.",
+    request: z.object({ userKey: z.string().min(1).max(120) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.cartItems).where(eq(schema.cartItems.userKey, args.userKey));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getWishlist: defineAction({
+    description: "Returns wishlist product ids and products for a user key.",
+    request: z.object({ userKey: z.string().min(1).max(120) }),
+    response: z.object({ ids: z.array(z.number()), products: z.array(productOut) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const items = await db.select().from(schema.wishlistItems).where(eq(schema.wishlistItems.userKey, args.userKey));
+      const ids = items.map((i) => i.productId);
+      if (ids.length === 0) return { ids: [], products: [] };
+      const prods = await db.select().from(schema.products).where(inArray(schema.products.id, ids));
+      return { ids, products: prods.map((r) => toProduct(r)) };
+    },
+  }),
+
+  toggleWishlist: defineAction({
+    description: "Adds a product to the wishlist, or removes it if already present.",
+    request: z.object({ userKey: z.string().min(1).max(120), productId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), inWishlist: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.wishlistItems).where(and(eq(schema.wishlistItems.userKey, args.userKey), eq(schema.wishlistItems.productId, args.productId))).limit(1);
+      if (existing[0]) { await db.delete(schema.wishlistItems).where(eq(schema.wishlistItems.id, existing[0].id)); ctx.invalidateQueries(); return { ok: true, inWishlist: false }; }
+      await db.insert(schema.wishlistItems).values({ userKey: args.userKey, productId: args.productId });
+      ctx.invalidateQueries();
+      return { ok: true, inWishlist: true };
+    },
+  }),
+
+  processPayment: defineAction({
+    description: "Processes an online payment for the checkout total. Validates UPI ids and card numbers (including the Luhn check) and records the transaction. Runs in demo gateway mode until live payment keys are connected.",
+    request: z.object({
+      userKey: z.string().min(1).max(120), method: z.enum(["UPI", "Card"]), amount: z.number().int().min(1).max(1000000),
+      upiId: z.string().trim().max(60).default(""),
+      cardNumber: z.string().trim().max(23).default(""), cardExpiry: z.string().trim().max(5).default(""),
+      cardCvv: z.string().trim().max(4).default(""), cardName: z.string().trim().max(60).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), reference: z.string(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      let detail = "";
+      if (args.method === "UPI") {
+        if (!/^[\w.\-]{2,}@[a-zA-Z][a-zA-Z0-9.\-]{1,}$/.test(args.upiId)) {
+          return { ok: false, reference: "", message: "Please enter a valid UPI ID, for example name@okbank." };
+        }
+        detail = args.upiId;
+      } else {
+        const digits = args.cardNumber.replace(/[\s-]/g, "");
+        if (!luhnValid(digits)) return { ok: false, reference: "", message: "This card number looks invalid. Please check the number and try again." };
+        const m = args.cardExpiry.match(/^(\d{2})\/(\d{2})$/);
+        if (!m) return { ok: false, reference: "", message: "Enter the card expiry as MM/YY." };
+        const month = parseInt(m[1] ?? "0", 10); const year = 2000 + parseInt(m[2] ?? "0", 10);
+        const now = new Date();
+        if (month < 1 || month > 12 || year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1)) {
+          return { ok: false, reference: "", message: "This card has expired. Please use a different card." };
+        }
+        if (!/^\d{3,4}$/.test(args.cardCvv)) return { ok: false, reference: "", message: "Enter the 3-digit CVV from the back of the card." };
+        if (args.cardName.trim().length < 2) return { ok: false, reference: "", message: "Enter the name printed on the card." };
+        detail = "Card ending " + digits.slice(-4);
+      }
+      const reference = "FKPAY" + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 900 + 100).toString();
+      await db.insert(schema.payments).values({ userKey: args.userKey, method: args.method, amount: args.amount, status: "success", reference, detail });
+      ctx.invalidateQueries();
+      return { ok: true, reference, message: "Payment successful." };
+    },
+  }),
+
+  placeOrder: defineAction({
+    description: "Places an order from the current cart and clears the cart. Online payments must carry a successful payment reference from processPayment.",
+    request: z.object({
+      userKey: z.string().min(1).max(120), customerName: z.string().trim().min(2).max(60),
+      phone: z.string().trim().min(10).max(15), address: z.string().trim().min(10).max(300),
+      paymentMethod: z.enum(["COD", "UPI", "Card"]), slot: z.string().trim().min(3).max(60),
+      paymentRef: z.string().trim().max(40).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), orderId: z.number(), total: z.number(), message: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const items = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, args.userKey));
+      if (items.length === 0) return { ok: false, orderId: 0, total: 0, message: "Your cart is empty. Add some items first." };
+      let paymentStatus: "Paid" | "Pay on Delivery" = "Pay on Delivery";
+      if (args.paymentMethod !== "COD") {
+        const pay = await db.select().from(schema.payments).where(and(eq(schema.payments.reference, args.paymentRef), eq(schema.payments.userKey, args.userKey), eq(schema.payments.status, "success"))).limit(1);
+        if (pay.length === 0) return { ok: false, orderId: 0, total: 0, message: "Payment could not be verified. Please complete the payment step again." };
+        paymentStatus = "Paid";
+      }
+      const prods = await db.select().from(schema.products).where(inArray(schema.products.id, items.map((i) => i.productId)));
+      const byId = new Map(prods.map((p) => [p.id, p]));
+      let total = 0;
+      for (const i of items) { const p = byId.get(i.productId); if (p) total += p.price * i.qty; }
+      const delivery = total >= 499 ? 0 : 40;
+      total += delivery;
+      const res = await db.insert(schema.orders).values({ userKey: args.userKey, customerName: args.customerName, phone: args.phone, address: args.address, paymentMethod: args.paymentMethod, paymentStatus, paymentRef: args.paymentMethod === "COD" ? "" : args.paymentRef, slot: args.slot, total, status: "Placed" }).returning({ id: schema.orders.id });
+      const orderId = res[0]?.id ?? 0;
+      for (const i of items) {
+        const p = byId.get(i.productId);
+        if (!p) continue;
+        await db.insert(schema.orderItems).values({ orderId, productId: p.id, name: p.name, price: p.price, qty: i.qty, unit: p.unit });
+        await db.update(schema.products).set({ stock: Math.max(0, p.stock - i.qty) }).where(eq(schema.products.id, p.id));
+        // Keep tracker-ready per-store stock in sync: fulfil from the store
+        // holding the most units first, spilling to the next store if needed.
+        let remaining = i.qty;
+        const srows = (await db.select().from(schema.storeStock).where(eq(schema.storeStock.productId, p.id))).sort((a, b) => b.qty - a.qty);
+        for (const sr of srows) {
+          if (remaining <= 0) break;
+          const take = Math.min(sr.qty, remaining);
+          if (take <= 0) continue;
+          const newQty = sr.qty - take;
+          await db.update(schema.storeStock).set({ qty: newQty, status: storeAvailability(newQty), updatedAt: new Date() }).where(eq(schema.storeStock.id, sr.id));
+          remaining -= take;
+        }
+      }
+      await db.delete(schema.cartItems).where(eq(schema.cartItems.userKey, args.userKey));
+      ctx.invalidateQueries();
+      return { ok: true, orderId, total, message: "Order placed successfully. Order #" + orderId };
+    },
+  }),
+
+  listOrders: defineAction({
+    description: "Lists orders for a user key, newest first, with their items.",
+    request: z.object({ userKey: z.string().min(1).max(120) }),
+    response: z.object({ orders: z.array(orderOut) }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.orders).where(eq(schema.orders.userKey, args.userKey)).orderBy(desc(schema.orders.id)).limit(30);
+      const out = [];
+      for (const o of rows) out.push(await toOrder(ctx, o));
+      return { orders: out };
+    },
+  }),
+
+  adminStats: defineAction({
+    description: "Returns admin dashboard stats: product count, order count, revenue and low-stock items.",
+    request: z.object({}),
+    response: z.object({ productCount: z.number(), orderCount: z.number(), revenue: z.number(), userCount: z.number(), lowStock: z.array(productOut), recentOrders: z.array(orderOut) }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const prods = await db.select().from(schema.products);
+      const ords = await db.select().from(schema.orders).orderBy(desc(schema.orders.id)).limit(50);
+      const usrs = await db.select({ id: schema.users.id }).from(schema.users);
+      const recent = [];
+      for (const o of ords.slice(0, 8)) recent.push(await toOrder(ctx, o));
+      return {
+        productCount: prods.length,
+        orderCount: ords.length,
+        revenue: ords.filter((o) => o.status !== "Cancelled").reduce((s, o) => s + o.total, 0),
+        userCount: usrs.length,
+        lowStock: prods.filter((p) => p.stock < 50).map((r) => toProduct(r)),
+        recentOrders: recent,
+      };
+    },
+  }),
+
+  adminSaveProduct: defineAction({
+    description: "Creates a product, or updates it when id is given (admin panel).",
+    request: z.object({
+      id: z.number().int().positive().optional(),
+      name: z.string().trim().min(2).max(80), brand: z.string().trim().min(1).max(60),
+      description: z.string().trim().max(500).default(""), category: z.string().trim().min(2).max(60),
+      price: z.number().int().min(1).max(100000), mrp: z.number().int().min(1).max(100000),
+      unit: z.string().trim().min(1).max(30), stock: z.number().int().min(0).max(100000),
+      imageSlug: z.string().trim().max(40).default("hero"), isVeg: z.boolean().default(true), featured: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean(), id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const vals = { name: args.name, brand: args.brand, description: args.description, category: args.category, price: args.price, mrp: Math.max(args.mrp, args.price), unit: args.unit, stock: args.stock, imageSlug: args.imageSlug || "hero", isVeg: args.isVeg ? 1 : 0, featured: args.featured ? 1 : 0 };
+      if (args.id) { await db.update(schema.products).set(vals).where(eq(schema.products.id, args.id)); await syncStoreStock(ctx, args.id, args.stock); ctx.invalidateQueries(); return { ok: true, id: args.id }; }
+      const res = await db.insert(schema.products).values({ ...vals, rating: 4.5 }).returning({ id: schema.products.id });
+      const newId = res[0]?.id ?? 0;
+      if (newId) await syncStoreStock(ctx, newId, args.stock);
+      ctx.invalidateQueries();
+      return { ok: true, id: newId };
+    },
+  }),
+
+  adminDeleteProduct: defineAction({
+    description: "Deletes a product by id (admin panel).",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.products).where(eq(schema.products.id, args.id));
+      await db.delete(schema.storeStock).where(eq(schema.storeStock.productId, args.id));
+      await db.delete(schema.cartItems).where(eq(schema.cartItems.productId, args.id));
+      await db.delete(schema.wishlistItems).where(eq(schema.wishlistItems.productId, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listStores: defineAction({
+    description: "Admin only: lists fulfilment stores with per-store in-stock / out-of-stock product counts. Other cities' stock details are never exposed to customers.",
+    request: z.object({}),
+    response: z.object({
+      stores: z.array(z.object({
+        id: z.number(), name: z.string(), area: z.string(), city: z.string(), address: z.string(), lat: z.number(), lng: z.number(),
+        totalProducts: z.number(), inStockProducts: z.number(), lowStockProducts: z.number(), outOfStockProducts: z.number(),
+      })),
+    }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const stores = await ensureStores(ctx);
+      const rows = await db.select().from(schema.storeStock);
+      return {
+        stores: stores.map((st) => {
+          const mine = rows.filter((r) => r.storeId === st.id);
+          return {
+            id: st.id, name: st.name, area: st.area, city: st.city, address: st.address, lat: st.lat, lng: st.lng,
+            totalProducts: mine.length,
+            inStockProducts: mine.filter((r) => r.status === "in_stock").length,
+            lowStockProducts: mine.filter((r) => r.status === "low_stock").length,
+            outOfStockProducts: mine.filter((r) => r.status === "out_of_stock").length,
+          };
+        }),
+      };
+    },
+  }),
+
+  adminStoreStock: defineAction({
+    description: "Admin only: full per-product, per-store stock matrix across every city, for inventory management.",
+    request: z.object({}),
+    response: z.object({
+      rows: z.array(z.object({ productId: z.number(), productName: z.string(), storeId: z.number(), storeName: z.string(), city: z.string(), qty: z.number(), status: availabilityEnum })),
+    }),
+    async handler(ctx) {
+      await ensureSeed(ctx);
+      const db = ctx.db<typeof schema>();
+      const stores = await ensureStores(ctx);
+      const prods = await db.select().from(schema.products).orderBy(asc(schema.products.name));
+      const stock = await db.select().from(schema.storeStock);
+      const byKey = new Map(stock.map((r) => [r.productId + ":" + r.storeId, r]));
+      const storeById = new Map(stores.map((s) => [s.id, s]));
+      const rows = [];
+      for (const p of prods) {
+        for (const st of stores) {
+          const r = byKey.get(p.id + ":" + st.id);
+          const qty = r?.qty ?? 0;
+          rows.push({ productId: p.id, productName: p.name, storeId: st.id, storeName: st.name, city: storeById.get(st.id)?.city ?? st.city, qty, status: storeAvailability(qty) });
+        }
+      }
+      return { rows };
+    },
+  }),
+
+  adminSetOrderStatus: defineAction({
+    description: "Updates an order's delivery status (admin panel).",
+    request: z.object({ orderId: z.number().int().positive(), status: z.enum(["Placed", "Packed", "Out for Delivery", "Delivered", "Cancelled"]) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.orders).set({ status: args.status }).where(eq(schema.orders.id, args.orderId));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+} satisfies ActionsModule;

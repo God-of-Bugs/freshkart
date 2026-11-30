@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795969041144,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795969041144,
+      "tag": "0002_grocery_store_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795969260839,
+      "tag": "0003_stores_and_store_stock_tracker_ready",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796030406746,
+      "tag": "0004_otp_payments_and_user_city",
+      "breakpoints": true
+    }
+  ]
+}

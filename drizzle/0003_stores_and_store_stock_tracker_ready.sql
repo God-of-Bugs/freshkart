@@ -1,0 +1,19 @@
+CREATE TABLE stores (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  area TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  lat REAL NOT NULL DEFAULT 0,
+  lng REAL NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE store_stock (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL,
+  store_id INTEGER NOT NULL,
+  qty INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'out_of_stock',
+  updated_at INTEGER NOT NULL
+);

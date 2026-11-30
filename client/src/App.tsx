@@ -1,0 +1,1091 @@
+import { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import { api, type ApiResponse } from "./api";
+
+const FIELDS = actionFields<typeof Actions>();
+type Product = ApiResponse<typeof api, "listProducts">["products"][number];
+type Order = ApiResponse<typeof api, "listOrders">["orders"][number];
+
+import heroImg from "./assets/products/hero.jpg";
+import bananaImg from "./assets/products/banana.jpg";
+import appleImg from "./assets/products/apple.jpg";
+import mangoImg from "./assets/products/mango.jpg";
+import tomatoImg from "./assets/products/tomato.jpg";
+import onionImg from "./assets/products/onion.jpg";
+import potatoImg from "./assets/products/potato.jpg";
+import carrotImg from "./assets/products/carrot.jpg";
+import spinachImg from "./assets/products/spinach.jpg";
+import milkImg from "./assets/products/milk.jpg";
+import eggsImg from "./assets/products/eggs.jpg";
+import cheeseImg from "./assets/products/cheese.jpg";
+import curdImg from "./assets/products/curd.jpg";
+import paneerImg from "./assets/products/paneer.jpg";
+import butterImg from "./assets/products/butter.jpg";
+import breadImg from "./assets/products/bread.jpg";
+import cookiesImg from "./assets/products/cookies.jpg";
+import riceImg from "./assets/products/rice.jpg";
+import flourImg from "./assets/products/flour.jpg";
+import chipsImg from "./assets/products/chips.jpg";
+import juiceImg from "./assets/products/juice.jpg";
+import coffeeImg from "./assets/products/coffee.jpg";
+import teaImg from "./assets/products/tea.jpg";
+import honeyImg from "./assets/products/honey.jpg";
+
+const IMAGES: Record<string, string> = {
+  hero: heroImg, banana: bananaImg, apple: appleImg, mango: mangoImg, tomato: tomatoImg,
+  onion: onionImg, potato: potatoImg, carrot: carrotImg, spinach: spinachImg, milk: milkImg,
+  eggs: eggsImg, cheese: cheeseImg, curd: curdImg, paneer: paneerImg, butter: butterImg,
+  bread: breadImg, cookies: cookiesImg, rice: riceImg, flour: flourImg, chips: chipsImg,
+  juice: juiceImg, coffee: coffeeImg, tea: teaImg, honey: honeyImg,
+};
+export function imgFor(slug: string): string { return IMAGES[slug] ?? heroImg; }
+
+const inr = (n: number) => "₹" + n.toLocaleString("en-IN");
+const CITIES = ["Mumbai", "Bengaluru", "New Delhi", "Kolkata"];
+const CATEGORY_ICONS: Record<string, string> = {
+  "All": "🛒", "Fruits & Vegetables": "🥦", "Dairy & Eggs": "🥛", "Bakery": "🍞",
+  "Atta, Rice & Dal": "🌾", "Snacks": "🍟", "Beverages": "🧃",
+};
+
+function availMeta(status: Product["availability"]): { label: string; color: string } {
+  if (status === "in_stock") return { label: "In Stock", color: "var(--success)" };
+  if (status === "low_stock") return { label: "Low Stock", color: "var(--warning)" };
+  return { label: "Out of Stock", color: "var(--danger)" };
+}
+
+type Session = { userId: number; name: string; email: string; phone: string; address: string; city: string };
+type View =
+  | { kind: "home" } | { kind: "detail"; id: number } | { kind: "cart" }
+  | { kind: "checkout" } | { kind: "success"; orderId: number; total: number; paymentLabel: string }
+  | { kind: "wishlist" } | { kind: "orders" } | { kind: "account" } | { kind: "admin" };
+
+function getUserKey(): string {
+  try {
+    const s = localStorage.getItem("fk_session");
+    if (s) { const p = JSON.parse(s) as Session; return "user:" + p.userId; }
+    let g = localStorage.getItem("fk_guest");
+    if (!g) { g = "guest:" + Math.random().toString(36).slice(2, 10); localStorage.setItem("fk_guest", g); }
+    return g;
+  } catch { return "guest:anon"; }
+}
+function getSession(): Session | null {
+  try { const s = localStorage.getItem("fk_session"); return s ? (JSON.parse(s) as Session) : null; } catch { return null; }
+}
+
+export function App() {
+  const qc = useQueryClient();
+  const [view, setView] = useState<View>({ kind: "home" });
+  const [session, setSession] = useState<Session | null>(() => getSession());
+  const [userKey, setUserKey] = useState<string>(() => getUserKey());
+  const [search, setSearch] = useState("");
+  const [category, setCategory] = useState("All");
+  const [sort, setSort] = useState<"popular" | "priceLow" | "priceHigh" | "rating" | "discount">("popular");
+  const [vegOnly, setVegOnly] = useState(false);
+  const [toast, setToast] = useState("");
+
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 2600); return () => clearTimeout(t); }, [toast]);
+  const go = (v: View) => { setView(v); window.scrollTo({ top: 0 }); };
+  const city = session?.city ?? "";
+
+  const productsQ = useQuery({ queryKey: ["products", search, category, sort, vegOnly, city], queryFn: () => api.listProducts({ search, category, vegOnly, sort, city }) });
+  const cartQ = useQuery({ queryKey: ["cart", userKey], queryFn: () => api.getCart({ userKey }) });
+  const wishQ = useQuery({ queryKey: ["wishlist", userKey], queryFn: () => api.getWishlist({ userKey }) });
+  const ordersQ = useQuery({ queryKey: ["orders", userKey], queryFn: () => api.listOrders({ userKey }), enabled: view.kind === "orders" || view.kind === "admin" });
+
+  const cartQty = useMemo(() => { const m = new Map<number, number>(); for (const l of cartQ.data?.lines ?? []) m.set(l.productId, l.qty); return m; }, [cartQ.data]);
+  const wishIds = useMemo(() => new Set(wishQ.data?.ids ?? []), [wishQ.data]);
+
+  const setQty = useMutation({
+    mutationFn: async (v: { productId: number; qty: number }) => await api.setCartQty({ userKey, productId: v.productId, qty: v.qty }),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["cart"] }); },
+    onError: (e) => setToast(e instanceof Error ? e.message : "Could not update the cart"),
+  });
+  const toggleWish = useMutation({
+    mutationFn: async (productId: number) => await api.toggleWishlist({ userKey, productId }),
+    onSuccess: (r) => { qc.invalidateQueries({ queryKey: ["wishlist"] }); setToast(r.inWishlist ? "Added to your wishlist" : "Removed from your wishlist"); },
+    onError: (e) => setToast(e instanceof Error ? e.message : "Could not update the wishlist"),
+  });
+
+  const applySession = (s: Session | null) => {
+    setSession(s);
+    try { if (s) localStorage.setItem("fk_session", JSON.stringify(s)); else localStorage.removeItem("fk_session"); } catch { /* ignore */ }
+    setUserKey(getUserKey());
+    qc.invalidateQueries();
+  };
+
+  const cartCount = cartQ.data?.itemCount ?? 0;
+
+  return (
+    <div className="future-app min-h-screen bg-[var(--bg)] text-[var(--text)] pb-24 lg:pb-10">
+      {/* ── Header ─────────────────────────────── */}
+      <header className="header-glass sticky top-0 z-40 border-b border-[var(--border)] pt-safe">
+        <div className="max-w-6xl mx-auto px-4 py-3">
+          <div className="flex items-center gap-3">
+            <button aria-label="FreshKart home" onClick={() => go({ kind: "home" })} className="text-left shrink-0">
+              <span className="font-display font-extrabold text-[22px] tracking-tight text-[var(--accent)]">Fresh<span className="text-[var(--text)]">Kart</span></span>
+              <span className="block text-[11px] text-[var(--dim)] -mt-0.5">Groceries in 30 minutes · Free delivery over ₹499</span>
+            </button>
+            <div className="flex-1 hidden md:block">
+              <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" className="w-full rounded-full border border-[var(--border)] bg-[var(--surface2)] px-5 py-2.5 text-sm outline-none" />
+            </div>
+            <nav className="flex items-center gap-1 ml-auto" aria-label="Main">
+              {session && (
+                <button aria-label={`Deliver to ${city || "set your location"}`} onClick={() => go({ kind: "account" })} className="max-sm:hidden flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-bold text-[var(--dim)]">
+                  <span aria-hidden>📍</span>{city || "Set location"}
+                </button>
+              )}
+              <HeaderBtn label="Wishlist" icon="❤️" badge={wishIds.size} onClick={() => go({ kind: "wishlist" })} active={view.kind === "wishlist"} />
+              <HeaderBtn label="Orders" icon="📦" onClick={() => go({ kind: "orders" })} active={view.kind === "orders"} />
+              <HeaderBtn label="Admin" icon="⚙️" onClick={() => go({ kind: "admin" })} active={view.kind === "admin"} />
+              <HeaderBtn label={session ? (session.name.split(" ")[0] ?? "Account") : "Login"} icon="👤" onClick={() => go({ kind: "account" })} active={view.kind === "account"} />
+              <button aria-label="Open cart" onClick={() => go({ kind: "cart" })} className="btn-primary relative ml-1 rounded-full font-bold px-4 py-2.5 text-sm min-h-[2.75rem]">
+                🛒 Cart{cartCount > 0 ? ` · ${cartCount}` : ""}
+              </button>
+            </nav>
+          </div>
+          <div className="mt-2 md:hidden">
+            <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" className="w-full rounded-full border border-[var(--border)] bg-[var(--surface2)] px-4 py-2.5 text-sm outline-none" />
+          </div>
+        </div>
+      </header>
+
+      <main key={view.kind === "detail" ? `detail-${view.id}` : view.kind} className="view-enter max-w-6xl mx-auto px-4">
+        {view.kind === "home" && (
+          <HomeView
+            products={productsQ.data?.products ?? []} categories={productsQ.data?.categories ?? ["All"]}
+            loading={productsQ.isPending} error={productsQ.isError}
+            category={category} setCategory={setCategory} sort={sort} setSort={setSort}
+            vegOnly={vegOnly} setVegOnly={setVegOnly} search={search} city={city} signedIn={!!session}
+            onSetLocation={() => go({ kind: "account" })}
+            cartQty={cartQty} wishIds={wishIds}
+            onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
+            onWish={(id) => toggleWish.mutate(id)}
+            onOpen={(id) => go({ kind: "detail", id })}
+          />
+        )}
+        {view.kind === "detail" && (
+          <DetailView id={view.id} city={city} signedIn={!!session} cartQty={cartQty} wishIds={wishIds}
+            onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
+            onWish={(id) => toggleWish.mutate(id)}
+            onOpen={(id) => go({ kind: "detail", id })}
+            onBack={() => go({ kind: "home" })} onCart={() => go({ kind: "cart" })}
+            onSetLocation={() => go({ kind: "account" })} />
+        )}
+        {view.kind === "cart" && (
+          <CartView lines={cartQ.data?.lines ?? []} subtotal={cartQ.data?.subtotal ?? 0} mrpTotal={cartQ.data?.mrpTotal ?? 0}
+            onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
+            onShop={() => go({ kind: "home" })} onCheckout={() => go({ kind: "checkout" })} imgFor={imgFor} />
+        )}
+        {view.kind === "checkout" && (
+          <CheckoutView userKey={userKey} session={session} subtotal={cartQ.data?.subtotal ?? 0}
+            onDone={(orderId, total, paymentLabel) => go({ kind: "success", orderId, total, paymentLabel })}
+            onBack={() => go({ kind: "cart" })} />
+        )}
+        {view.kind === "success" && (
+          <div className="py-16 text-center max-w-md mx-auto">
+            <div className="text-6xl" aria-hidden>🎉</div>
+            <h1 className="font-display text-3xl font-extrabold mt-4">Order placed successfully</h1>
+            <p className="text-[var(--dim)] mt-2">Order <strong className="text-[var(--text)]">#{view.orderId}</strong> · Total <strong className="text-[var(--text)]">{inr(view.total)}</strong></p>
+            <p className="text-[var(--dim)] mt-1 text-sm">{view.paymentLabel}</p>
+            <p className="text-[var(--dim)] mt-1 text-sm">Your groceries will arrive in your selected slot. You can follow the delivery status on the Orders page.</p>
+            <div className="flex gap-3 justify-center mt-6">
+              <button onClick={() => go({ kind: "orders" })} className="btn-primary rounded-full font-bold px-6 py-3">Track Order</button>
+              <button onClick={() => go({ kind: "home" })} className="rounded-full border border-[var(--border)] font-bold px-6 py-3">Continue Shopping</button>
+            </div>
+          </div>
+        )}
+        {view.kind === "wishlist" && (
+          <section className="py-6">
+            <h1 className="font-display text-2xl font-extrabold">My Wishlist</h1>
+            {(wishQ.data?.products ?? []).length === 0 ? (
+              <EmptyState icon="🤍" title="Your wishlist is empty" sub="Tap the heart on any product and it will be saved here for later." action="Browse Products" onAction={() => go({ kind: "home" })} />
+            ) : (
+              <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 mt-5">
+                {(wishQ.data?.products ?? []).map((p) => (
+                  <ProductCard key={p.id} p={p} qty={cartQty.get(p.id) ?? 0} wished={wishIds.has(p.id)}
+                    onQty={(q) => setQty.mutate({ productId: p.id, qty: q })} onWish={() => toggleWish.mutate(p.id)} onOpen={() => go({ kind: "detail", id: p.id })} />
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+        {view.kind === "orders" && (
+          <section className="py-6">
+            <h1 className="font-display text-2xl font-extrabold">My Orders</h1>
+            {(ordersQ.data?.orders ?? []).length === 0 ? (
+              <EmptyState icon="🧺" title="No orders yet" sub="Place your first order and fresh groceries will be on their way." action="Start Shopping" onAction={() => go({ kind: "home" })} />
+            ) : (
+              <div className="space-y-4 mt-5">{(ordersQ.data?.orders ?? []).map((o) => <OrderCard key={o.id} o={o} />)}</div>
+            )}
+          </section>
+        )}
+        {view.kind === "account" && <AccountView session={session} userKey={userKey} applySession={applySession} setToast={setToast} onOrders={() => go({ kind: "orders" })} />}
+        {view.kind === "admin" && <AdminView setToast={setToast} onOpen={(id) => go({ kind: "detail", id })} />}
+      </main>
+
+      {/* Mobile cart bar + bottom nav */}
+      {cartCount > 0 && view.kind !== "cart" && view.kind !== "checkout" && (
+        <button aria-label="View cart and checkout" onClick={() => go({ kind: "cart" })} className="anim-bar-up btn-primary fixed bottom-16 lg:hidden left-4 right-4 z-40 rounded-2xl font-bold py-3.5 px-5 flex justify-between shadow-xl">
+          <span>{cartCount} item{cartCount > 1 ? "s" : ""} · {inr(cartQ.data?.subtotal ?? 0)}</span><span>View Cart →</span>
+        </button>
+      )}
+      <nav className="fixed bottom-0 inset-x-0 z-40 bg-[var(--surface)] border-t border-[var(--border)] pb-safe lg:hidden" aria-label="Bottom">
+        <div className="grid grid-cols-5">
+          <BottomBtn label="Home" icon="🏠" active={view.kind === "home"} onClick={() => go({ kind: "home" })} />
+          <BottomBtn label="Wishlist" icon="❤️" active={view.kind === "wishlist"} onClick={() => go({ kind: "wishlist" })} />
+          <BottomBtn label="Cart" icon="🛒" active={view.kind === "cart"} onClick={() => go({ kind: "cart" })} />
+          <BottomBtn label="Orders" icon="📦" active={view.kind === "orders"} onClick={() => go({ kind: "orders" })} />
+          <BottomBtn label="Account" icon="👤" active={view.kind === "account"} onClick={() => go({ kind: "account" })} />
+        </div>
+      </nav>
+
+      {toast && <div role="status" className="anim-slide-up fixed bottom-32 lg:bottom-8 left-1/2 -translate-x-1/2 z-50 border border-[var(--border)] bg-[var(--text)] text-[var(--bg)] font-semibold text-sm px-5 py-3 rounded-full shadow-2xl max-w-[90vw] text-center">{toast}</div>}
+    </div>
+  );
+}
+
+function HeaderBtn({ label, icon, onClick, active, badge }: { label: string; icon: string; onClick: () => void; active?: boolean; badge?: number }) {
+  return (
+    <button aria-label={label} onClick={onClick} className={`relative max-sm:hidden flex flex-col items-center px-2.5 py-1.5 rounded-xl text-[11px] font-semibold min-w-[3.25rem] ${active ? "text-[var(--accent)] bg-[var(--surface2)]" : "text-[var(--dim)]"}`}>
+      <span className="text-lg leading-none" aria-hidden>{icon}</span>{label}
+      {badge != null && badge > 0 && <span className="absolute top-0 right-1 bg-[var(--accent2)] text-white text-[10px] font-bold rounded-full px-1.5 py-0.5">{badge}</span>}
+    </button>
+  );
+}
+function BottomBtn({ label, icon, onClick, active }: { label: string; icon: string; onClick: () => void; active?: boolean }) {
+  return <button aria-label={label} onClick={onClick} className={`flex flex-col items-center py-2 text-[11px] font-semibold min-h-[3.25rem] justify-center ${active ? "text-[var(--accent)]" : "text-[var(--dim)]"}`}><span className="text-xl leading-none" aria-hidden>{icon}</span>{label}</button>;
+}
+function EmptyState({ icon, title, sub, action, onAction }: { icon: string; title: string; sub: string; action: string; onAction: () => void }) {
+  return (
+    <div className="text-center py-14">
+      <div className="text-5xl" aria-hidden>{icon}</div>
+      <h2 className="font-display text-xl font-bold mt-3">{title}</h2>
+      <p className="text-[var(--dim)] text-sm mt-1 max-w-sm mx-auto">{sub}</p>
+      <button onClick={onAction} className="btn-primary mt-5 rounded-full font-bold px-6 py-3">{action}</button>
+    </div>
+  );
+}
+
+/* ── Home ─────────────────────────────────── */
+function HomeView(props: {
+  products: Product[]; categories: string[]; loading: boolean; error: boolean;
+  category: string; setCategory: (c: string) => void;
+  sort: "popular" | "priceLow" | "priceHigh" | "rating" | "discount"; setSort: (s: "popular" | "priceLow" | "priceHigh" | "rating" | "discount") => void;
+  vegOnly: boolean; setVegOnly: (v: boolean) => void; search: string;
+  city: string; signedIn: boolean; onSetLocation: () => void;
+  cartQty: Map<number, number>; wishIds: Set<number>;
+  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void;
+}) {
+  const featured = props.products.filter((p) => p.featured);
+  return (
+    <div>
+      <section className="relative mt-4 rounded-3xl overflow-hidden min-h-[220px] sm:min-h-[280px] flex items-end" aria-label="Fresh groceries banner">
+        <img src={heroImg} alt="A colourful market stall of fresh vegetables and fruit" className="absolute inset-0 w-full h-full object-cover" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
+        <div className="relative p-5 sm:p-8 text-white max-w-xl">
+          <p className="float-chip inline-block font-display font-bold text-[var(--gold)] text-xs sm:text-sm bg-black/40 border border-white/25 rounded-full px-3 py-1.5 backdrop-blur">Fresh stock, updated every morning</p>
+          <h1 className="font-display text-3xl sm:text-5xl font-extrabold leading-tight mt-2">Fresh groceries,<br />delivered to your door.</h1>
+          <p className="text-white/85 text-sm sm:text-base mt-2">Vegetables, dairy, staples and snacks — free delivery on orders over ₹499, in as little as 30 minutes.</p>
+        </div>
+      </section>
+
+      <div className="ticker-wrap mt-3 rounded-full border border-[var(--border)] bg-[var(--surface)] py-2" aria-hidden>
+        <div className="ticker-track font-display text-[11px] sm:text-xs font-bold tracking-wide text-[var(--accent)]">
+          {[0, 1].map((n) => (
+            <span key={n} className="flex shrink-0">
+              {["30-minute delivery", "Free delivery over ₹499", "100% freshness guarantee", "New deals every day", "Secure online payments", "Easy returns & instant refunds"].map((t) => (
+                <span key={t} className="mx-5 whitespace-nowrap">{t} <span className="text-[var(--accent2)]">·</span></span>
+              ))}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {props.signedIn && !props.city && (
+        <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex flex-wrap items-center gap-3">
+          <p className="text-sm"><strong>Set your delivery city</strong> <span className="text-[var(--dim)]">to see live availability at the store near you.</span></p>
+          <button onClick={props.onSetLocation} className="btn-primary rounded-full font-bold px-4 py-2 text-sm ml-auto" aria-label="Set your delivery city">Set Location</button>
+        </div>
+      )}
+      {props.city && (
+        <p className="mt-3 text-sm text-[var(--dim)]">Showing availability for <strong className="text-[var(--text)]">📍 {props.city}</strong> — stock at your nearest FreshKart store.</p>
+      )}
+
+      <div className="flex gap-2 overflow-x-auto no-scrollbar py-4 -mx-4 px-4" role="tablist" aria-label="Categories">
+        {props.categories.map((c) => (
+          <button key={c} role="tab" aria-selected={props.category === c} aria-label={`Category ${c}`} onClick={() => props.setCategory(c)}
+            className={`shrink-0 rounded-full px-4 py-2.5 text-sm font-bold border min-h-[2.75rem] ${props.category === c ? "bg-[var(--accent)] text-[var(--on-accent)] border-[var(--accent)]" : "bg-[var(--surface)] border-[var(--border)]"}`}>
+            {CATEGORY_ICONS[c] ?? "🛍️"} {c}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 pb-2">
+        <label className="flex items-center gap-2 bg-[var(--surface)] border border-[var(--border)] rounded-full px-4 py-2 text-sm font-semibold cursor-pointer min-h-[2.75rem]">
+          <input type="checkbox" aria-label="Vegetarian products only" checked={props.vegOnly} onChange={(e) => props.setVegOnly(e.target.checked)} className="w-4 h-4 accent-green-700" /> Veg only
+        </label>
+        <label className="flex items-center gap-2 bg-[var(--surface)] border border-[var(--border)] rounded-full px-4 py-2 text-sm font-semibold min-h-[2.75rem]">
+          Sort:
+          <select aria-label="Sort products" value={props.sort} onChange={(e) => props.setSort(e.target.value as typeof props.sort)} className="bg-transparent font-bold outline-none">
+            <option value="popular">Popular</option>
+            <option value="priceLow">Price: Low to High</option>
+            <option value="priceHigh">Price: High to Low</option>
+            <option value="rating">Top Rated</option>
+            <option value="discount">Biggest Discount</option>
+          </select>
+        </label>
+        <span className="text-sm text-[var(--dim)] ml-auto" role="status">{props.products.length} products</span>
+      </div>
+
+      {props.loading && <p className="py-16 text-center text-[var(--dim)]">Loading fresh stock…</p>}
+      {props.error && <p className="py-16 text-center text-[var(--danger)]">Products could not be loaded. Please refresh the page and try again.</p>}
+      {!props.loading && props.products.length === 0 && (
+        <EmptyState icon="🔍" title="Nothing found" sub={`No products match "${props.search}". Check the spelling or try a different category.`} action="View All Products" onAction={() => props.setCategory("All")} />
+      )}
+
+      {props.category === "All" && !props.search && featured.length > 0 && (
+        <section className="mt-4" aria-label="Today's best deals">
+          <h2 className="font-display text-xl sm:text-2xl font-extrabold">Today's Best Deals</h2>
+          <div className="flex gap-3 sm:gap-4 overflow-x-auto no-scrollbar py-4 -mx-4 px-4 snap-x">
+            {featured.map((p) => (
+              <div key={p.id} className="w-[240px] sm:w-[270px] shrink-0 snap-start">
+                <ProductCard p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {props.products.length > 0 && (
+        <section className="mt-2" aria-label="All products">
+          <h2 className="font-display text-xl sm:text-2xl font-extrabold">{props.category === "All" ? "All Products" : props.category}</h2>
+          <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4">
+            {props.products.map((p) => (
+              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="grid sm:grid-cols-3 gap-3 my-6" aria-label="Our promises">
+        <Promise icon="🚀" title="30-Minute Delivery" sub="Pick a slot and your order arrives on time." />
+        <Promise icon="🌿" title="Freshness Guaranteed" sub="Not happy with the quality? Instant refund, no questions asked." />
+        <Promise icon="💸" title="Everyday Low Prices" sub="Below MRP on every product, every day." />
+      </section>
+    </div>
+  );
+}
+function Promise({ icon, title, sub }: { icon: string; title: string; sub: string }) {
+  return <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-4 flex gap-3"><span className="text-2xl" aria-hidden>{icon}</span><div><p className="font-bold text-sm">{title}</p><p className="text-[var(--dim)] text-xs mt-0.5">{sub}</p></div></div>;
+}
+
+/* ── Product card ─────────────────────────── */
+export function ProductCard({ p, qty, wished, onQty, onWish, onOpen }: { p: Product; qty: number; wished: boolean; onQty: (q: number) => void; onWish: () => void; onOpen: () => void }) {
+  const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
+  const effStock = p.localQty ?? p.stock;
+  const meta = availMeta(p.availability);
+  return (
+    <article className="product-card glass border border-[var(--border)] rounded-3xl overflow-hidden flex flex-col h-full">
+      <div className="relative">
+        <button aria-label={`View details of ${p.name}`} onClick={onOpen} className="block w-full">
+          <img src={imgFor(p.imageSlug)} alt={p.name} loading="lazy" className="w-full aspect-[4/3] object-cover" />
+        </button>
+        {off > 0 && <span className="absolute top-2 left-2 bg-[var(--accent2)] text-white text-[11px] font-extrabold px-2 py-1 rounded-full">{off}% OFF</span>}
+        <button aria-label={wished ? `Remove ${p.name} from wishlist` : `Add ${p.name} to wishlist`} onClick={onWish} className="absolute top-2 right-2 bg-white/95 rounded-full w-9 h-9 flex items-center justify-center shadow text-base">{wished ? "❤️" : "🤍"}</button>
+        <span className="absolute bottom-2 left-2 bg-white/95 text-[11px] font-bold px-2 py-0.5 rounded-full">⭐ {p.rating.toFixed(1)}</span>
+      </div>
+      <div className="p-3 flex flex-col flex-1">
+        <p className="text-[11px] font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.brand}</p>
+        <button onClick={onOpen} className="text-left font-bold text-[15px] leading-snug mt-0.5 hover:text-[var(--accent)]" aria-label={`${p.name} details`}>{p.name}</button>
+        <p className="text-xs text-[var(--dim)] mt-0.5">{p.unit}{effStock > 0 && effStock < 10 ? ` · Only ${effStock} left` : ""}</p>
+        <p className="flex items-center gap-1.5 text-[11px] font-bold mt-1.5">
+          <span className="status-dot" style={{ background: meta.color }} aria-hidden />
+          <span style={{ color: meta.color }}>{meta.label}</span>
+          {p.localStoreName && <span className="text-[var(--dim)] font-semibold truncate">· at {p.localStoreName}</span>}
+        </p>
+        <div className="mt-auto pt-3 flex items-end justify-between gap-2">
+          <div><span className="font-extrabold text-lg">{inr(p.price)}</span>{p.mrp > p.price && <span className="text-[var(--dim)] line-through text-xs ml-1.5">{inr(p.mrp)}</span>}</div>
+          {effStock === 0 ? <span className="text-[var(--danger)] font-bold text-sm">Out of Stock</span> : qty === 0 ? (
+            <button aria-label={`Add ${p.name} to cart`} onClick={() => onQty(1)} className="btn-primary rounded-full font-extrabold px-5 py-2 text-sm min-h-[2.5rem]">ADD +</button>
+          ) : (
+            <div className="flex items-center gap-1 bg-[var(--accent)] text-[var(--on-accent)] rounded-full px-1 py-1">
+              <button aria-label={`Decrease quantity of ${p.name}`} onClick={() => onQty(qty - 1)} className="w-8 h-8 font-extrabold text-lg">−</button>
+              <span className="font-extrabold min-w-[1.25rem] text-center" aria-label={`Quantity ${qty}`}>{qty}</span>
+              <button aria-label={`Increase quantity of ${p.name}`} onClick={() => onQty(Math.min(qty + 1, effStock))} className="w-8 h-8 font-extrabold text-lg">+</button>
+            </div>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+/* ── Detail ───────────────────────────────── */
+function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpen, onBack, onCart, onSetLocation }: {
+  id: number; city: string; signedIn: boolean; cartQty: Map<number, number>; wishIds: Set<number>;
+  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void;
+  onBack: () => void; onCart: () => void; onSetLocation: () => void;
+}) {
+  const q = useQuery({ queryKey: ["product", id, city], queryFn: () => api.getProduct({ id, city }) });
+  if (q.isPending) return <p className="py-16 text-center text-[var(--dim)]">Loading…</p>;
+  const p = q.data?.product;
+  if (!p) return <EmptyState icon="😕" title="Product not found" sub="This product is no longer available." action="Back to Shop" onAction={onBack} />;
+  const qty = cartQty.get(p.id) ?? 0;
+  const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
+  const effStock = p.localQty ?? p.stock;
+  const meta = availMeta(p.availability);
+  const local = q.data?.localAvailability ?? null;
+  return (
+    <div className="py-5">
+      <button onClick={onBack} className="font-bold text-[var(--accent)] min-h-[2.75rem]" aria-label="Back to products">← All Products</button>
+      <div className="grid md:grid-cols-2 gap-6 mt-2">
+        <div className="relative rounded-3xl overflow-hidden border border-[var(--border)]">
+          <img src={imgFor(p.imageSlug)} alt={p.name} className="w-full aspect-[4/3] object-cover" />
+          {off > 0 && <span className="absolute top-3 left-3 bg-[var(--accent2)] text-white text-sm font-extrabold px-3 py-1.5 rounded-full">{off}% OFF</span>}
+        </div>
+        <div>
+          <p className="text-xs font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.category} · {p.brand}</p>
+          <h1 className="font-display text-3xl font-extrabold mt-1">{p.name}</h1>
+          <p className="mt-2"><span className="bg-[var(--surface2)] font-bold text-sm px-2.5 py-1 rounded-full">⭐ {p.rating.toFixed(1)} rating</span> <span className="text-[var(--dim)] text-sm ml-2">{p.unit}</span></p>
+          <p className="text-[var(--dim)] leading-relaxed mt-3">{p.description}</p>
+          <div className="flex items-end gap-3 mt-5">
+            <span className="font-display text-4xl font-extrabold">{inr(p.price)}</span>
+            {p.mrp > p.price && <><span className="text-[var(--dim)] line-through text-lg">{inr(p.mrp)}</span><span className="text-[var(--accent2)] font-extrabold">You save {inr(p.mrp - p.price)}</span></>}
+          </div>
+          <p className="text-sm mt-2 flex items-center gap-2 flex-wrap">
+            <span className="status-dot" style={{ background: meta.color }} aria-hidden />
+            {p.availability === "out_of_stock"
+              ? <span className="font-bold" style={{ color: meta.color }}>{local ? `Out of stock at your ${local.city} store right now` : "Out of stock right now"}</span>
+              : p.availability === "low_stock"
+                ? <span className="font-bold" style={{ color: meta.color }}>Low stock — only {effStock} left, order soon</span>
+                : <span className="font-bold" style={{ color: meta.color }}>In stock ({effStock} available{local ? ` in ${local.city}` : ""})</span>}
+          </p>
+
+          {local ? (
+            <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+              <p className="font-bold text-sm">Availability near you</p>
+              <p className="text-sm text-[var(--dim)] mt-1">🏬 {local.storeName} · {local.area}, {local.city}</p>
+              <p className="flex items-center gap-1.5 text-sm font-bold mt-2">
+                <span className="status-dot" style={{ background: availMeta(local.status).color }} aria-hidden />
+                <span style={{ color: availMeta(local.status).color }}>
+                  {local.status === "in_stock" ? `In stock · ${local.qty} available` : local.status === "low_stock" ? `Low stock · only ${local.qty} left` : "Out of stock at this store"}
+                </span>
+              </p>
+            </div>
+          ) : (
+            <div className="mt-4 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] p-4">
+              <p className="text-sm text-[var(--dim)]">{signedIn ? "Set your delivery city in your account to see availability at the store near you." : "Sign in and set your delivery city to see availability at the store near you."}</p>
+              <button onClick={onSetLocation} className="btn-primary rounded-full font-bold px-4 py-2 text-sm mt-2" aria-label="Set your delivery city">{signedIn ? "Set My City" : "Sign In"}</button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-3 mt-6">
+            {qty === 0 ? (
+              <button aria-label={`Add ${p.name} to cart`} disabled={effStock === 0} onClick={() => onQty(p.id, 1)} className="btn-primary rounded-full font-extrabold px-8 py-3.5 disabled:opacity-40">🛒 Add to Cart</button>
+            ) : (
+              <div className="flex items-center gap-2 bg-[var(--accent)] text-[var(--on-accent)] rounded-full px-2 py-1.5">
+                <button aria-label="Decrease quantity" onClick={() => onQty(p.id, qty - 1)} className="w-10 h-10 font-extrabold text-xl">−</button>
+                <span className="font-extrabold text-lg min-w-[1.5rem] text-center">{qty}</span>
+                <button aria-label="Increase quantity" onClick={() => onQty(p.id, Math.min(qty + 1, effStock))} className="w-10 h-10 font-extrabold text-xl">+</button>
+              </div>
+            )}
+            {qty > 0 && <button onClick={onCart} className="rounded-full bg-[var(--accent2)] text-white font-extrabold px-8 py-3.5">Go to Checkout →</button>}
+            <button aria-label="Toggle wishlist" onClick={() => onWish(p.id)} className="rounded-full border border-[var(--border)] font-bold px-6 py-3.5">{wishIds.has(p.id) ? "❤️ Wishlisted" : "🤍 Wishlist"}</button>
+          </div>
+          <div className="grid grid-cols-3 gap-2 mt-7 text-center">
+            <Promise icon="🚀" title="30 min" sub="Fast delivery" /><Promise icon="🌿" title="Fresh" sub="Quality checked" /><Promise icon="↩️" title="Easy Returns" sub="Instant refund" />
+          </div>
+        </div>
+      </div>
+      {(q.data?.related ?? []).length > 0 && (
+        <section className="mt-10">
+          <h2 className="font-display text-xl font-extrabold">You may also like</h2>
+          <div className="product-grid grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mt-4">
+            {(q.data?.related ?? []).map((r) => (
+              <ProductCard key={r.id} p={r} qty={cartQty.get(r.id) ?? 0} wished={wishIds.has(r.id)} onQty={(nq) => onQty(r.id, nq)} onWish={() => onWish(r.id)} onOpen={() => onOpen(r.id)} />
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+/* ── Cart ─────────────────────────────────── */
+function CartView({ lines, subtotal, mrpTotal, onQty, onShop, onCheckout }: {
+  lines: ApiResponse<typeof api, "getCart">["lines"]; subtotal: number; mrpTotal: number;
+  onQty: (id: number, q: number) => void; onShop: () => void; onCheckout: () => void;
+  imgFor: (s: string) => string;
+}) {
+  if (lines.length === 0) return <EmptyState icon="🛒" title="Your cart is empty" sub="Add something fresh — vegetables, fruit, milk, snacks and more." action="Start Shopping" onAction={onShop} />;
+  const delivery = subtotal >= 499 ? 0 : 40;
+  return (
+    <section className="py-6 grid lg:grid-cols-[1fr_360px] gap-6 items-start">
+      <div>
+        <h1 className="font-display text-2xl font-extrabold">My Cart ({lines.length} item{lines.length > 1 ? "s" : ""})</h1>
+        <div className="space-y-3 mt-4">
+          {lines.map((l) => (
+            <div key={l.productId} className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-3 flex gap-3 items-center">
+              <img src={imgFor(l.imageSlug)} alt={l.name} className="w-20 h-20 rounded-xl object-cover shrink-0" />
+              <div className="flex-1 min-w-0">
+                <p className="font-bold truncate">{l.name}</p>
+                <p className="text-xs text-[var(--dim)]">{l.unit}</p>
+                <p className="font-extrabold mt-1">{inr(l.price * l.qty)} <span className="text-[var(--dim)] line-through text-xs font-normal">{inr(l.mrp * l.qty)}</span></p>
+              </div>
+              <div className="flex items-center gap-1 bg-[var(--surface2)] rounded-full px-1 py-1 shrink-0">
+                <button aria-label={`Decrease quantity of ${l.name}`} onClick={() => onQty(l.productId, l.qty - 1)} className="w-9 h-9 font-extrabold text-lg">−</button>
+                <span className="font-extrabold min-w-[1.25rem] text-center">{l.qty}</span>
+                <button aria-label={`Increase quantity of ${l.name}`} onClick={() => onQty(l.productId, Math.min(l.qty + 1, l.stock))} className="w-9 h-9 font-extrabold text-lg">+</button>
+              </div>
+            </div>
+          ))}
+        </div>
+        <button onClick={onShop} className="mt-4 font-bold text-[var(--accent)] min-h-[2.75rem]">+ Add more items</button>
+      </div>
+      <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 lg:sticky lg:top-32">
+        <h2 className="font-display font-extrabold text-lg">Bill Details</h2>
+        <dl className="space-y-2 mt-3 text-sm">
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">MRP Total</dt><dd className="line-through">{inr(mrpTotal)}</dd></div>
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">Item Total</dt><dd className="font-bold">{inr(subtotal)}</dd></div>
+          <div className="flex justify-between"><dt className="text-[var(--dim)]">Delivery</dt><dd className="font-bold">{delivery === 0 ? <span className="text-[var(--accent)]">FREE</span> : inr(delivery)}</dd></div>
+          {delivery > 0 && <p className="text-xs text-[var(--accent2)] font-semibold">Add {inr(499 - subtotal)} more to get FREE delivery.</p>}
+          <div className="border-t border-[var(--border)] pt-3 flex justify-between text-base"><dt className="font-extrabold">Total to Pay</dt><dd className="font-extrabold">{inr(subtotal + delivery)}</dd></div>
+          <p className="text-[var(--accent)] font-bold text-sm">You save {inr(mrpTotal - subtotal)} on this order</p>
+        </dl>
+        <button onClick={onCheckout} className="btn-primary w-full mt-5 rounded-full font-extrabold py-4">Checkout → {inr(subtotal + delivery)}</button>
+      </aside>
+    </section>
+  );
+}
+
+/* ── Orders ───────────────────────────────── */
+function OrderCard({ o }: { o: Order }) {
+  const steps = ["Placed", "Packed", "Out for Delivery", "Delivered"];
+  const idx = steps.indexOf(o.status);
+  return (
+    <article className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5">
+      <div className="flex flex-wrap justify-between gap-2">
+        <div><h3 className="font-display font-extrabold">Order #{o.id}</h3><p className="text-xs text-[var(--dim)]">{new Date(o.createdAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })} · Slot: {o.slot}</p></div>
+        <span className={`font-extrabold text-sm px-3 py-1.5 rounded-full h-fit ${o.status === "Delivered" ? "bg-green-100 text-green-800" : o.status === "Cancelled" ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800"}`}>{o.status}</span>
+      </div>
+      <p className="text-xs mt-2 flex flex-wrap gap-x-2 gap-y-1">
+        <span className="font-bold">Payment:</span>
+        <span>{o.paymentMethod === "COD" ? "Cash on Delivery" : o.paymentMethod}</span>
+        <span className={o.paymentStatus === "Paid" ? "text-[var(--success)] font-bold" : "text-[var(--dim)] font-semibold"}>· {o.paymentStatus}</span>
+        {o.paymentRef && <span className="text-[var(--dim)]">· Ref {o.paymentRef}</span>}
+      </p>
+      {o.status !== "Cancelled" && (
+        <div className="flex items-center gap-1 mt-4" aria-label={`Status progress ${o.status}`}>
+          {steps.map((s, i) => (
+            <div key={s} className="flex-1"><div className={`h-2 rounded-full ${i <= idx ? "bg-[var(--accent)]" : "bg-[var(--border)]"}`} /><p className={`text-[10px] mt-1 font-semibold ${i <= idx ? "text-[var(--accent)]" : "text-[var(--dim)]"}`}>{s}</p></div>
+          ))}
+        </div>
+      )}
+      <ul className="mt-4 space-y-1 text-sm">
+        {o.items.map((it, i) => <li key={i} className="flex justify-between"><span>{it.name} <span className="text-[var(--dim)]">× {it.qty} ({it.unit})</span></span><span className="font-semibold">{inr(it.price * it.qty)}</span></li>)}
+      </ul>
+      <div className="border-t border-[var(--border)] mt-3 pt-3 flex justify-between"><span className="text-[var(--dim)] text-sm">{o.customerName} · {o.phone}</span><span className="font-extrabold">Total {inr(o.total)}</span></div>
+      <p className="text-xs text-[var(--dim)] mt-1">📍 {o.address}</p>
+    </article>
+  );
+}
+
+/* ── Checkout + Payment ───────────────────── */
+function CheckoutView({ userKey, session, subtotal, onDone, onBack }: {
+  userKey: string; session: Session | null; subtotal: number;
+  onDone: (orderId: number, total: number, paymentLabel: string) => void; onBack: () => void;
+}) {
+  const [name, setName] = useState(session?.name ?? "");
+  const [phone, setPhone] = useState(session?.phone ?? "");
+  const [address, setAddress] = useState(session?.address ?? "");
+  const [slot, setSlot] = useState("Today, 6–8 PM");
+  const [pay, setPay] = useState<"COD" | "UPI" | "Card">("COD");
+  const [step, setStep] = useState<"details" | "payment">("details");
+  const [err, setErr] = useState("");
+  const [upiId, setUpiId] = useState("");
+  const [cardNumber, setCardNumber] = useState("");
+  const [cardExpiry, setCardExpiry] = useState("");
+  const [cardCvv, setCardCvv] = useState("");
+  const [cardName, setCardName] = useState("");
+  const delivery = subtotal >= 499 ? 0 : 40;
+  const total = subtotal + delivery;
+
+  const placeM = useMutation({
+    mutationFn: async (paymentRef: string) => await api.placeOrder({ userKey, customerName: name, phone, address, paymentMethod: pay, slot, paymentRef }),
+    onSuccess: (r, paymentRef) => {
+      if (r.ok) onDone(r.orderId, r.total, pay === "COD" ? "Payment: Cash on Delivery" : `Paid online via ${pay} · Transaction ${paymentRef}`);
+      else setErr(r.message);
+    },
+    onError: (e) => setErr(e instanceof Error ? e.message : "The order could not be placed. Please try again."),
+  });
+  const payM = useMutation({
+    mutationFn: async () => await api.processPayment({ userKey, method: pay === "Card" ? "Card" : "UPI", amount: total, upiId, cardNumber, cardExpiry, cardCvv, cardName }),
+    onSuccess: (r) => { if (r.ok) { setErr(""); placeM.mutate(r.reference); } else setErr(r.message); },
+    onError: (e) => setErr(e instanceof Error ? e.message : "Payment failed. Please try again."),
+  });
+  const busy = payM.isPending || placeM.isPending;
+
+  const submitDetails = () => {
+    if (name.trim().length < 2) return setErr("Please enter your full name (at least 2 characters).");
+    if (!/^[0-9+\s]{10,15}$/.test(phone.trim())) return setErr("Please enter a valid 10-digit mobile number.");
+    if (address.trim().length < 10) return setErr("Please enter your complete address — house number, street, area (at least 10 characters).");
+    setErr("");
+    if (pay === "COD") placeM.mutate(""); else setStep("payment");
+  };
+  const submitPayment = () => {
+    setErr("");
+    if (pay === "UPI" && !/^[\w.\-]{2,}@/.test(upiId.trim())) return setErr("Please enter a valid UPI ID, for example name@okbank.");
+    if (pay === "Card") {
+      if (cardNumber.replace(/[\s-]/g, "").length < 13) return setErr("Please enter the full card number.");
+      if (!/^\d{2}\/\d{2}$/.test(cardExpiry)) return setErr("Enter the card expiry as MM/YY.");
+      if (!/^\d{3,4}$/.test(cardCvv)) return setErr("Enter the 3-digit CVV from the back of the card.");
+      if (cardName.trim().length < 2) return setErr("Enter the name printed on the card.");
+    }
+    payM.mutate();
+  };
+
+  return (
+    <section className="py-6 max-w-2xl mx-auto">
+      <button onClick={onBack} className="font-bold text-[var(--accent)] min-h-[2.75rem]" aria-label="Back to cart">← Cart</button>
+      <h1 className="font-display text-2xl font-extrabold">{step === "payment" ? "Payment" : "Checkout"}</h1>
+      <div className="flex items-center gap-2 mt-3 text-xs font-bold" aria-label="Checkout progress">
+        <span className="px-3 py-1.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)]">1 · Delivery Details</span>
+        <span className={`px-3 py-1.5 rounded-full ${step === "payment" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "bg-[var(--surface2)] text-[var(--dim)]"}`}>2 · Payment</span>
+      </div>
+
+      {step === "details" && (
+        <>
+          {!session && <p className="text-sm bg-[var(--surface2)] rounded-2xl px-4 py-3 mt-3">You are checking out as a guest. Create an account to save your address and see availability for your city.</p>}
+          <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-4">
+            <div>
+              <label htmlFor="co-name" className="font-bold text-sm">Full Name</label>
+              <input id="co-name" {...FIELDS.placeOrder.customerName} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Mayank Kumar" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+            </div>
+            <div>
+              <label htmlFor="co-phone" className="font-bold text-sm">Mobile Number</label>
+              <input id="co-phone" {...FIELDS.placeOrder.phone} value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="10-digit mobile number" inputMode="tel" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+            </div>
+            <div>
+              <label htmlFor="co-address" className="font-bold text-sm">Delivery Address</label>
+              <textarea id="co-address" {...FIELDS.placeOrder.address} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="House number, street, area, landmark, city, PIN code" rows={3} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+            </div>
+            <fieldset>
+              <legend className="font-bold text-sm">Delivery Slot</legend>
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                {["Today, 6–8 PM", "Today, 8–10 PM", "Tomorrow, 7–9 AM", "Tomorrow, 6–8 PM"].map((s) => (
+                  <button key={s} type="button" aria-pressed={slot === s} aria-label={`Slot ${s}`} onClick={() => setSlot(s)} className={`rounded-xl border px-3 py-3 text-sm font-bold ${slot === s ? "border-[var(--accent)] bg-[var(--surface2)] text-[var(--accent)]" : "border-[var(--border)]"}`}>{s}</button>
+                ))}
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend className="font-bold text-sm">Payment Method</legend>
+              <div className="grid grid-cols-3 gap-2 mt-2">
+                {([["UPI", "📱 UPI"], ["Card", "💳 Card"], ["COD", "💵 Cash"]] as const).map(([v, label]) => (
+                  <button key={v} type="button" aria-pressed={pay === v} aria-label={`Payment method ${label}`} onClick={() => setPay(v)} className={`rounded-xl border px-3 py-3 text-sm font-bold ${pay === v ? "border-[var(--accent)] bg-[var(--surface2)] text-[var(--accent)]" : "border-[var(--border)]"}`}>{label}</button>
+                ))}
+              </div>
+              <p className="text-xs text-[var(--dim)] mt-2">{pay === "COD" ? "Pay in cash when your order arrives." : pay === "UPI" ? "You will confirm your UPI payment on the next step." : "You will enter your card details on the next step. Card data is never stored."}</p>
+            </fieldset>
+            <dl className="border-t border-[var(--border)] pt-3 space-y-1.5 text-sm">
+              <div className="flex justify-between"><dt className="text-[var(--dim)]">Item total</dt><dd className="font-bold">{inr(subtotal)}</dd></div>
+              <div className="flex justify-between"><dt className="text-[var(--dim)]">Delivery</dt><dd className="font-bold">{delivery === 0 ? "FREE" : inr(delivery)}</dd></div>
+              <div className="flex justify-between text-base"><dt className="font-extrabold">Total</dt><dd className="font-extrabold">{inr(total)}</dd></div>
+            </dl>
+            {err && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{err}</p>}
+            <button onClick={submitDetails} disabled={busy} className="btn-primary w-full rounded-full font-extrabold py-4 disabled:opacity-50" aria-label="Continue to payment or place order">
+              {busy ? "Placing your order…" : pay === "COD" ? `Place Order · ${inr(total)}` : `Continue to Payment · ${inr(total)}`}
+            </button>
+          </div>
+        </>
+      )}
+
+      {step === "payment" && (
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-4">
+          <div className="flex items-center justify-between">
+            <p className="font-bold">{pay === "UPI" ? "Pay with UPI" : "Pay with Card"}</p>
+            <span className="font-extrabold">{inr(total)}</span>
+          </div>
+          {pay === "UPI" && (
+            <div>
+              <label htmlFor="pay-upi" className="font-bold text-sm">Your UPI ID</label>
+              <input id="pay-upi" {...FIELDS.processPayment.upiId} value={upiId} onChange={(e) => setUpiId(e.target.value)} placeholder="yourname@okbank" autoComplete="off" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+              <p className="text-xs text-[var(--dim)] mt-1.5">A collect request will be sent to this UPI ID. Approve it in your UPI app to complete the payment.</p>
+            </div>
+          )}
+          {pay === "Card" && (
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="pay-cardname" className="font-bold text-sm">Name on Card</label>
+                <input id="pay-cardname" {...FIELDS.processPayment.cardName} value={cardName} onChange={(e) => setCardName(e.target.value)} placeholder="Name as printed on the card" autoComplete="cc-name" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+              </div>
+              <div>
+                <label htmlFor="pay-cardnum" className="font-bold text-sm">Card Number</label>
+                <input id="pay-cardnum" {...FIELDS.processPayment.cardNumber} value={cardNumber} onChange={(e) => setCardNumber(e.target.value.replace(/[^\d]/g, "").replace(/(\d{4})(?=\d)/g, "$1 "))} placeholder="1234 5678 9012 3456" inputMode="numeric" autoComplete="cc-number" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none tracking-wider" />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="pay-exp" className="font-bold text-sm">Expiry (MM/YY)</label>
+                  <input id="pay-exp" {...FIELDS.processPayment.cardExpiry} value={cardExpiry} onChange={(e) => setCardExpiry(e.target.value)} placeholder="MM/YY" inputMode="numeric" autoComplete="cc-exp" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+                </div>
+                <div>
+                  <label htmlFor="pay-cvv" className="font-bold text-sm">CVV</label>
+                  <input id="pay-cvv" {...FIELDS.processPayment.cardCvv} value={cardCvv} onChange={(e) => setCardCvv(e.target.value.replace(/[^\d]/g, ""))} placeholder="•••" type="password" inputMode="numeric" autoComplete="cc-csc" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+                </div>
+              </div>
+              <p className="text-xs text-[var(--dim)]">Your card number and CVV are used only to process this payment and are never saved.</p>
+            </div>
+          )}
+          {err && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{err}</p>}
+          <button onClick={submitPayment} disabled={busy} className="btn-primary w-full rounded-full font-extrabold py-4 disabled:opacity-50 flex items-center justify-center gap-2" aria-label={`Pay ${inr(total)} now`}>
+            {busy ? <><span className="spinner" aria-hidden /> Processing payment securely…</> : `🔒 Pay ${inr(total)}`}
+          </button>
+          <button onClick={() => { setStep("details"); setErr(""); }} disabled={busy} className="w-full rounded-full border border-[var(--border)] font-bold py-3 disabled:opacity-50" aria-label="Back to delivery details">← Back to Details</button>
+          <p className="text-[11px] text-[var(--dim)] text-center">Payments currently run through the built-in demo gateway. Connect live Razorpay/Stripe keys in the backend to accept real payments — the checkout flow stays exactly the same.</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ── Account (OTP login) ──────────────────── */
+function AccountView({ session, userKey, applySession, setToast, onOrders }: {
+  session: Session | null; userKey: string; applySession: (s: Session | null) => void; setToast: (s: string) => void; onOrders: () => void;
+}) {
+  const qc = useQueryClient();
+  const [email, setEmail] = useState("");
+  const [name, setName] = useState("");
+  const [needsName, setNeedsName] = useState(false);
+  const [step, setStep] = useState<"email" | "code">("email");
+  const [code, setCode] = useState("");
+  const [err, setErr] = useState("");
+  const [resendIn, setResendIn] = useState(0);
+  const [expiresIn, setExpiresIn] = useState(0);
+  const [addrPhone, setAddrPhone] = useState(session?.phone ?? "");
+  const [addrCity, setAddrCity] = useState(session?.city ?? "");
+  const [addr, setAddr] = useState(session?.address ?? "");
+
+  // After sign-in completes inside this same view, sync the delivery form
+  // with the freshly loaded profile (the useState initializers above ran
+  // while the customer was still signed out).
+  useEffect(() => {
+    if (session) { setAddrPhone(session.phone); setAddrCity(session.city); setAddr(session.address); }
+  }, [session?.userId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Resend cooldown + code-expiry countdown while the code step is open.
+  useEffect(() => {
+    if (step !== "code") return;
+    const t = setInterval(() => { setResendIn((s) => Math.max(0, s - 1)); setExpiresIn((s) => Math.max(0, s - 1)); }, 1000);
+    return () => clearInterval(t);
+  }, [step]);
+
+  const requestM = useMutation({
+    mutationFn: async () => await api.requestOtp({ email, name }),
+    onSuccess: (r) => {
+      if (r.ok) { setStep("code"); setErr(""); setCode(""); setResendIn(45); setExpiresIn(r.expiresInMinutes * 60); }
+      else if (r.needsName) { setNeedsName(true); setErr(r.message); }
+      else setErr(r.message);
+    },
+    onError: (e) => setErr(e instanceof Error ? e.message : "Could not send the code. Please try again."),
+  });
+  const verifyM = useMutation({
+    mutationFn: async () => {
+      const r = await api.verifyOtp({ email, code });
+      // Carry the guest cart/wishlist into the account so nothing the
+      // customer picked before signing in disappears at login.
+      if (r.ok && userKey.startsWith("guest:")) {
+        try { await api.mergeGuestData({ guestKey: userKey, userKey: "user:" + r.userId }); } catch { /* non-fatal: sign-in still succeeds */ }
+      }
+      return r;
+    },
+    onSuccess: (r) => {
+      if (r.ok) { applySession({ userId: r.userId, name: r.name, email: r.email, phone: r.phone, address: r.address, city: r.city }); setToast(r.message); }
+      else setErr(r.message);
+    },
+    onError: (e) => setErr(e instanceof Error ? e.message : "Verification failed. Please try again."),
+  });
+  const saveAddr = useMutation({
+    mutationFn: async () => { if (!session) return { ok: false }; return await api.updateProfile({ userId: session.userId, phone: addrPhone, address: addr, city: addrCity }); },
+    onSuccess: () => { if (session) applySession({ ...session, phone: addrPhone, address: addr, city: addrCity }); setToast("Delivery details saved"); qc.invalidateQueries(); },
+    onError: (e) => setToast(e instanceof Error ? e.message : "Could not save"),
+  });
+
+  if (session) {
+    return (
+      <section className="py-6 max-w-xl mx-auto">
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-6 text-center">
+          <div className="w-16 h-16 mx-auto rounded-full bg-[var(--surface2)] flex items-center justify-center text-3xl" aria-hidden>👤</div>
+          <h1 className="font-display text-2xl font-extrabold mt-3">{session.name}</h1>
+          <p className="text-[var(--dim)] text-sm">{session.email}{session.city ? ` · 📍 ${session.city}` : ""}</p>
+          <div className="flex gap-3 justify-center mt-5">
+            <button onClick={onOrders} className="btn-primary rounded-full font-bold px-6 py-3">My Orders</button>
+            <button onClick={() => { applySession(null); setToast("You have been signed out. See you soon!"); }} className="rounded-full border border-[var(--border)] font-bold px-6 py-3" aria-label="Sign out">Sign Out</button>
+          </div>
+        </div>
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-3">
+          <h2 className="font-display font-extrabold">Delivery Details</h2>
+          <p className="text-xs text-[var(--dim)]">Your city decides which store fulfils your orders — you will only see availability for your own city.</p>
+          <div><label htmlFor="pf-phone" className="font-bold text-sm">Mobile Number</label>
+            <input id="pf-phone" {...FIELDS.updateProfile.phone} value={addrPhone} onChange={(e) => setAddrPhone(e.target.value)} placeholder="10-digit mobile number" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
+          <div><label htmlFor="pf-city" className="font-bold text-sm">Your City</label>
+            <select id="pf-city" aria-label="Your city" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none">
+              <option value="">Select your city…</option>
+              {CITIES.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select></div>
+          <div><label htmlFor="pf-address" className="font-bold text-sm">Address</label>
+            <textarea id="pf-address" {...FIELDS.updateProfile.address} value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="House number, street, area, landmark, city, PIN code" rows={3} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
+          <button onClick={() => saveAddr.mutate()} disabled={saveAddr.isPending} className="btn-primary rounded-full font-bold px-6 py-3 disabled:opacity-50" aria-label="Save delivery details">Save Details</button>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="py-6 max-w-md mx-auto">
+      <h1 className="font-display text-2xl font-extrabold text-center">Welcome to FreshKart</h1>
+      <p className="text-center text-[var(--dim)] text-sm mt-1">Sign in with a one-time code sent to your email — no password to remember.</p>
+      <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-5 space-y-4">
+        {step === "email" && (
+          <>
+            <div><label htmlFor="otp-name" className="font-bold text-sm">Your Name <span className="text-[var(--dim)] font-medium">— new customers only, needed once at first sign-in</span></label>
+              <input id="otp-name" {...FIELDS.requestOtp.name} value={name} onChange={(e) => setName(e.target.value)} placeholder="Your full name" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
+            <div><label htmlFor="otp-email" className="font-bold text-sm">Email Address</label>
+              <input id="otp-email" {...FIELDS.requestOtp.email} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" type="email" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
+            {err && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{err}</p>}
+            <button aria-label="Send one-time login code" disabled={requestM.isPending}
+              onClick={() => {
+                setErr("");
+                if (!/^\S+@\S+\.\S+$/.test(email)) return setErr("Please enter a valid email address.");
+                if (needsName && name.trim().length < 2) return setErr("Please enter your name (at least 2 characters) so we can create your account.");
+                requestM.mutate();
+              }}
+              className="btn-primary w-full rounded-full font-extrabold py-4 disabled:opacity-50">
+              {requestM.isPending ? "Sending code…" : "Send Login Code →"}
+            </button>
+            <p className="text-[11px] text-[var(--dim)] text-center">New here? Add your name above and we will create your account when you verify the code. Returning customers can leave the name blank.</p>
+          </>
+        )}
+        {step === "code" && (
+          <>
+            <p className="text-sm">Your 6-digit login code is on its way to <strong>{email}</strong>. Enter it below{expiresIn > 0 ? <> — it expires in <strong>{Math.floor(expiresIn / 60)}:{String(expiresIn % 60).padStart(2, "0")}</strong></> : " — it is valid for 10 minutes"}. Delivery can take a minute or two; if it does not arrive, check your spam folder or tap "Resend code".</p>
+            <div><label htmlFor="otp-code" className="font-bold text-sm">One-Time Code</label>
+              <input id="otp-code" {...FIELDS.verifyOtp.code} value={code} onChange={(e) => setCode(e.target.value.replace(/[^\d]/g, ""))} placeholder="••••••" inputMode="numeric" autoComplete="one-time-code" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none text-center font-display text-2xl font-extrabold tracking-[0.4em]" /></div>
+            {err && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{err}</p>}
+            <button aria-label="Verify code and sign in" disabled={verifyM.isPending}
+              onClick={() => { setErr(""); if (code.length !== 6) return setErr("Please enter the full 6-digit code."); verifyM.mutate(); }}
+              className="btn-primary w-full rounded-full font-extrabold py-4 disabled:opacity-50">
+              {verifyM.isPending ? "Verifying…" : "Verify & Sign In →"}
+            </button>
+            <div className="flex justify-between text-sm font-bold">
+              <button onClick={() => { setStep("email"); setErr(""); setCode(""); }} className="text-[var(--dim)]" aria-label="Use a different email">← Different email</button>
+              <button onClick={() => { setErr(""); requestM.mutate(); }} disabled={requestM.isPending || resendIn > 0} className="text-[var(--accent)] disabled:opacity-50" aria-label="Resend code">{resendIn > 0 ? `Resend code in ${resendIn}s` : "Resend code"}</button>
+            </div>
+            <p className="text-[11px] text-[var(--dim)]">Tip: if you requested more than one code, any of the recent codes sent to this email will work.</p>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/* ── Admin ────────────────────────────────── */
+type AdminProductForm = { id?: number; name: string; brand: string; description: string; category: string; price: string; mrp: string; unit: string; stock: string; imageSlug: string; isVeg: boolean; featured: boolean };
+const EMPTY_FORM: AdminProductForm = { name: "", brand: "FreshKart", description: "", category: "Fruits & Vegetables", price: "", mrp: "", unit: "1 kg", stock: "50", imageSlug: "hero", isVeg: true, featured: false };
+const IMAGE_SLUGS = ["hero", "banana", "apple", "mango", "tomato", "onion", "potato", "carrot", "spinach", "milk", "eggs", "cheese", "curd", "paneer", "butter", "bread", "cookies", "rice", "flour", "chips", "juice", "coffee", "tea", "honey"];
+
+function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen: (id: number) => void }) {
+  const qc = useQueryClient();
+  const statsQ = useQuery({ queryKey: ["adminStats"], queryFn: () => api.adminStats({}) });
+  const productsQ = useQuery({ queryKey: ["products", "", "All", "popular", false, ""], queryFn: () => api.listProducts({ search: "", category: "All", vegOnly: false, sort: "popular", city: "" }) });
+  const storesQ = useQuery({ queryKey: ["adminStores"], queryFn: () => api.listStores({}) });
+  const stockQ = useQuery({ queryKey: ["adminStoreStock"], queryFn: () => api.adminStoreStock({}) });
+  const [form, setForm] = useState<AdminProductForm>(EMPTY_FORM);
+  const [formErr, setFormErr] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
+  const [stockStore, setStockStore] = useState<number>(0);
+
+  const saveM = useMutation({
+    mutationFn: async () => await api.adminSaveProduct({
+      ...(form.id ? { id: form.id } : {}), name: form.name, brand: form.brand, description: form.description, category: form.category,
+      price: parseInt(form.price, 10), mrp: parseInt(form.mrp || form.price, 10), unit: form.unit, stock: parseInt(form.stock, 10),
+      imageSlug: form.imageSlug, isVeg: form.isVeg, featured: form.featured,
+    }),
+    onSuccess: () => { setToast(form.id ? "Product updated" : "New product is now live"); setForm(EMPTY_FORM); setFormErr(""); qc.invalidateQueries({ queryKey: ["products"] }); qc.invalidateQueries({ queryKey: ["adminStats"] }); qc.invalidateQueries({ queryKey: ["adminStoreStock"] }); },
+    onError: (e) => setFormErr(e instanceof Error ? e.message : "Could not save the product"),
+  });
+  const delM = useMutation({
+    mutationFn: async (id: number) => await api.adminDeleteProduct({ id }),
+    onSuccess: () => { setToast("Product deleted"); setConfirmDelete(null); qc.invalidateQueries({ queryKey: ["products"] }); qc.invalidateQueries({ queryKey: ["adminStats"] }); qc.invalidateQueries({ queryKey: ["adminStoreStock"] }); },
+    onError: (e) => setToast(e instanceof Error ? e.message : "Could not delete"),
+  });
+  const statusM = useMutation({
+    mutationFn: async (v: { orderId: number; status: "Placed" | "Packed" | "Out for Delivery" | "Delivered" | "Cancelled" }) => await api.adminSetOrderStatus(v),
+    onSuccess: () => { setToast("Order status updated"); qc.invalidateQueries({ queryKey: ["adminStats"] }); qc.invalidateQueries({ queryKey: ["orders"] }); },
+    onError: (e) => setToast(e instanceof Error ? e.message : "Could not update the status"),
+  });
+
+  const s = statsQ.data;
+  const submitForm = () => {
+    if (form.name.trim().length < 2) return setFormErr("Please enter the product name.");
+    if (!form.price || parseInt(form.price, 10) < 1) return setFormErr("Please enter a valid price (₹1 or more).");
+    if (!form.unit.trim()) return setFormErr("Please enter the unit — for example 1 kg or 500 g.");
+    setFormErr(""); saveM.mutate();
+  };
+  const stores = storesQ.data?.stores ?? [];
+  const activeStore = stores[stockStore] ?? stores[0];
+  const stockRows = (stockQ.data?.rows ?? []).filter((r) => activeStore && r.storeId === activeStore.id);
+
+  return (
+    <section className="py-6">
+      <h1 className="font-display text-2xl font-extrabold">Admin Panel</h1>
+      <p className="text-[var(--dim)] text-sm mt-1">The store control room — products, orders, payments and inventory across every city are managed here. Per-city stock details are visible only in this panel; customers only ever see availability for their own city.</p>
+
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5">
+        <StatCard label="Total Products" value={String(s?.productCount ?? "…")} icon="📦" />
+        <StatCard label="Total Orders" value={String(s?.orderCount ?? "…")} icon="🧾" />
+        <StatCard label="Revenue" value={s ? inr(s.revenue) : "…"} icon="💰" />
+        <StatCard label="Registered Customers" value={String(s?.userCount ?? "…")} icon="👥" />
+      </div>
+
+      {(s?.lowStock ?? []).length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 mt-4 text-sm text-amber-900">
+          <strong>Low stock alert:</strong> {(s?.lowStock ?? []).map((p) => `${p.name} (${p.stock})`).join(", ")} — please restock soon.
+        </div>
+      )}
+
+      <div className="grid lg:grid-cols-[380px_1fr] gap-6 mt-6 items-start">
+        <form className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 space-y-3" onSubmit={(e) => { e.preventDefault(); submitForm(); }}>
+          <h2 className="font-display font-extrabold">{form.id ? `Edit — ${form.name}` : "Add a New Product"}</h2>
+          <img src={imgFor(form.imageSlug)} alt="Selected product photo preview" className="w-full aspect-[16/9] object-cover rounded-2xl" />
+          <div><label htmlFor="ad-name" className="font-bold text-sm">Product Name</label>
+            <input id="ad-name" {...FIELDS.adminSaveProduct.name} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Kesar Mango" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+          <div className="grid grid-cols-2 gap-2">
+            <div><label htmlFor="ad-brand" className="font-bold text-sm">Brand</label>
+              <input id="ad-brand" {...FIELDS.adminSaveProduct.brand} value={form.brand} onChange={(e) => setForm({ ...form, brand: e.target.value })} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+            <div><label htmlFor="ad-cat" className="font-bold text-sm">Category</label>
+              <select id="ad-cat" aria-label="Product category" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none">
+                {["Fruits & Vegetables", "Dairy & Eggs", "Bakery", "Atta, Rice & Dal", "Snacks", "Beverages"].map((c) => <option key={c} value={c}>{c}</option>)}
+              </select></div>
+          </div>
+          <div><label htmlFor="ad-desc" className="font-bold text-sm">Description</label>
+            <textarea id="ad-desc" {...FIELDS.adminSaveProduct.description} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} rows={2} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+          <div className="grid grid-cols-3 gap-2">
+            <div><label htmlFor="ad-price" className="font-bold text-sm">Price ₹</label>
+              <input id="ad-price" {...FIELDS.adminSaveProduct.price} value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} inputMode="numeric" placeholder="99" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+            <div><label htmlFor="ad-mrp" className="font-bold text-sm">MRP ₹</label>
+              <input id="ad-mrp" {...FIELDS.adminSaveProduct.mrp} value={form.mrp} onChange={(e) => setForm({ ...form, mrp: e.target.value })} inputMode="numeric" placeholder="129" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+            <div><label htmlFor="ad-stock" className="font-bold text-sm">Stock</label>
+              <input id="ad-stock" {...FIELDS.adminSaveProduct.stock} value={form.stock} onChange={(e) => setForm({ ...form, stock: e.target.value })} inputMode="numeric" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div><label htmlFor="ad-unit" className="font-bold text-sm">Unit</label>
+              <input id="ad-unit" {...FIELDS.adminSaveProduct.unit} value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })} placeholder="1 kg" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none" /></div>
+            <div><label htmlFor="ad-img" className="font-bold text-sm">Photo</label>
+              <select id="ad-img" aria-label="Product photo" value={form.imageSlug} onChange={(e) => setForm({ ...form, imageSlug: e.target.value })} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 outline-none">
+                {IMAGE_SLUGS.map((sl) => <option key={sl} value={sl}>{sl}</option>)}
+              </select></div>
+          </div>
+          <div className="flex gap-4">
+            <label className="flex items-center gap-2 text-sm font-semibold cursor-pointer min-h-[2.5rem]"><input type="checkbox" aria-label="Vegetarian product" checked={form.isVeg} onChange={(e) => setForm({ ...form, isVeg: e.target.checked })} className="w-4 h-4 accent-green-700" /> Vegetarian</label>
+            <label className="flex items-center gap-2 text-sm font-semibold cursor-pointer min-h-[2.5rem]"><input type="checkbox" aria-label="Featured deal" checked={form.featured} onChange={(e) => setForm({ ...form, featured: e.target.checked })} className="w-4 h-4 accent-orange-600" /> Best Deal</label>
+          </div>
+          {formErr && <p role="alert" className="text-[var(--danger)] font-semibold text-sm">{formErr}</p>}
+          <div className="flex gap-2">
+            <button type="submit" disabled={saveM.isPending} className="btn-primary flex-1 rounded-full font-extrabold py-3 disabled:opacity-50" aria-label="Save product">{saveM.isPending ? "Saving…" : form.id ? "Update Product" : "Publish Product"}</button>
+            {form.id && <button type="button" onClick={() => { setForm(EMPTY_FORM); setFormErr(""); }} className="rounded-full border border-[var(--border)] font-bold px-5" aria-label="Cancel editing">Cancel</button>}
+          </div>
+        </form>
+
+        <div className="space-y-6 min-w-0">
+          <div>
+            <h2 className="font-display font-extrabold text-lg">All Products ({productsQ.data?.products.length ?? 0})</h2>
+            <div className="mt-3 space-y-2">
+              {(productsQ.data?.products ?? []).map((p) => (
+                <div key={p.id} className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-3 flex items-center gap-3">
+                  <img src={imgFor(p.imageSlug)} alt={p.name} className="w-14 h-14 rounded-xl object-cover shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <p className="font-bold truncate">{p.name}</p>
+                    <p className="text-xs text-[var(--dim)]">{p.category} · {inr(p.price)} / {p.unit} · Stock {p.stock}{p.featured ? " · Best Deal" : ""}</p>
+                  </div>
+                  <button aria-label={`View ${p.name}`} onClick={() => onOpen(p.id)} className="rounded-full border border-[var(--border)] font-bold px-3 py-2 text-sm">View</button>
+                  <button aria-label={`Edit ${p.name}`} onClick={() => setForm({ id: p.id, name: p.name, brand: p.brand, description: p.description, category: p.category, price: String(p.price), mrp: String(p.mrp), unit: p.unit, stock: String(p.stock), imageSlug: p.imageSlug, isVeg: p.isVeg, featured: p.featured })} className="rounded-full bg-[var(--surface2)] font-bold px-3 py-2 text-sm">Edit</button>
+                  <button aria-label={`Delete ${p.name}`} onClick={() => setConfirmDelete(p)} className="rounded-full bg-red-50 text-red-700 font-bold px-3 py-2 text-sm">Delete</button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <h2 className="font-display font-extrabold text-lg">Recent Orders</h2>
+            {(s?.recentOrders ?? []).length === 0 ? <p className="text-[var(--dim)] text-sm mt-2">No orders have come in yet.</p> : (
+              <div className="mt-3 space-y-3">
+                {(s?.recentOrders ?? []).map((o) => (
+                  <div key={o.id} className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-4">
+                    <div className="flex flex-wrap justify-between gap-2 items-center">
+                      <p className="font-bold">#{o.id} · {o.customerName} · {inr(o.total)}</p>
+                      <select aria-label={`Change status of order ${o.id}`} value={o.status} onChange={(e) => statusM.mutate({ orderId: o.id, status: e.target.value as "Placed" | "Packed" | "Out for Delivery" | "Delivered" | "Cancelled" })} className="rounded-full border border-[var(--border)] bg-[var(--bg)] font-bold text-sm px-3 py-2">
+                        {["Placed", "Packed", "Out for Delivery", "Delivered", "Cancelled"].map((st) => <option key={st} value={st}>{st}</option>)}
+                      </select>
+                    </div>
+                    <p className="text-xs text-[var(--dim)] mt-1">{o.items.map((i) => `${i.name} ×${i.qty}`).join(", ")} · {o.slot} · {o.paymentMethod === "COD" ? "Cash on Delivery" : o.paymentMethod} · {o.paymentStatus}{o.paymentRef ? ` · ${o.paymentRef}` : ""}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <h2 className="font-display font-extrabold text-lg">Store Inventory — All Cities <span className="text-xs font-bold text-[var(--accent2)] align-middle">ADMIN ONLY</span></h2>
+            <p className="text-[var(--dim)] text-xs mt-1">Full stock position for every store. Customers never see this — they only see availability for their own city.</p>
+            <div className="grid sm:grid-cols-2 gap-3 mt-4">
+              {stores.map((st, i) => (
+                <button key={st.id} onClick={() => setStockStore(i)} aria-pressed={activeStore?.id === st.id} aria-label={`View stock for ${st.name}, ${st.city}`} className={`text-left rounded-2xl border p-4 ${activeStore?.id === st.id ? "border-[var(--accent)] bg-[var(--surface2)]" : "border-[var(--border)] bg-[var(--surface)]"}`}>
+                  <p className="font-bold text-sm">{st.name}</p>
+                  <p className="text-xs text-[var(--dim)] mt-0.5">📍 {st.area}, {st.city} · {st.address}</p>
+                  <p className="text-xs font-bold mt-2 flex flex-wrap gap-x-3">
+                    <span className="text-[var(--success)]">{st.inStockProducts} in stock</span>
+                    <span className="text-[var(--warning)]">{st.lowStockProducts} low</span>
+                    <span className="text-[var(--danger)]">{st.outOfStockProducts} out of stock</span>
+                  </p>
+                </button>
+              ))}
+            </div>
+            {activeStore && (
+              <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+                <p className="font-bold text-sm px-4 py-3 border-b border-[var(--border)]">{activeStore.name} — {activeStore.city} · {stockRows.length} products</p>
+                <ul className="divide-y divide-[var(--border)] max-h-[420px] overflow-y-auto">
+                  {stockRows.map((r) => (
+                    <li key={r.productId} className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm">
+                      <span className="font-semibold truncate">{r.productName}</span>
+                      <span className="flex items-center gap-1.5 font-bold text-xs shrink-0">
+                        <span className="status-dot" style={{ background: availMeta(r.status).color }} aria-hidden />
+                        <span style={{ color: availMeta(r.status).color }}>{r.status === "out_of_stock" ? "Out of Stock" : `${r.qty} units`}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {confirmDelete && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-4" role="dialog" aria-label="Confirm delete">
+          <div className="bg-[var(--surface)] rounded-3xl p-6 max-w-sm w-full">
+            <h3 className="font-display font-extrabold text-lg">Delete this product?</h3>
+            <p className="text-[var(--dim)] text-sm mt-2">"{confirmDelete.name}" will be permanently removed from the store, including from all carts and wishlists.</p>
+            <div className="flex gap-3 mt-5">
+              <button onClick={() => setConfirmDelete(null)} className="flex-1 rounded-full border border-[var(--border)] font-bold py-3" aria-label="Cancel delete">Cancel</button>
+              <button onClick={() => delM.mutate(confirmDelete.id)} disabled={delM.isPending} className="flex-1 rounded-full bg-red-600 text-white font-extrabold py-3 disabled:opacity-50" aria-label="Confirm delete">Delete</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+function StatCard({ label, value, icon }: { label: string; value: string; icon: string }) {
+  return <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-4"><p className="text-2xl" aria-hidden>{icon}</p><p className="font-display text-2xl font-extrabold mt-1">{value}</p><p className="text-[var(--dim)] text-xs font-semibold">{label}</p></div>;
+}

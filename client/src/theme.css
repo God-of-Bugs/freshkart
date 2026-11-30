@@ -1,0 +1,112 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px; --text-xs--line-height: 16px;
+  --text-sm: 14px; --text-sm--line-height: 20px;
+  --text-base: 16px; --text-base--line-height: 24px;
+  --text-lg: 18px; --text-lg--line-height: 28px;
+  --text-xl: 20px; --text-xl--line-height: 28px;
+  --text-2xl: 24px; --text-2xl--line-height: 32px;
+  --text-3xl: 30px; --text-3xl--line-height: 36px;
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+:root {
+  color-scheme: light;
+  --bg: #f4f6f3;
+  --surface: #ffffff;
+  --surface2: #edf2ec;
+  --text: #1c2a21;
+  --dim: #5d6f63;
+  --border: #dde5dc;
+  --accent: #177245;
+  --accent-strong: #0e5a35;
+  --accent2: #d95d1e;
+  --gold: #b07d10;
+  --info: #2563eb;
+  --danger: #c62f3b;
+  --success: #177245;
+  --warning: #b45309;
+  --on-accent: #ffffff;
+  --shadow: 0 10px 30px -14px rgba(23, 66, 43, 0.22);
+  --radius: 16px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+/* FreshKart ships one fixed light theme — the approved production design.
+   There is deliberately no dark-mode variant: the earlier dark palette is
+   what the owner rejected as too "ultra", and devices set to dark mode were
+   silently swapping it back in, making the redesign look unchanged. */
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) { min-height: 2.25rem; }
+  body { font-family: var(--font-sans); background: var(--bg); color: var(--text); }
+  h1, h2, h3, .font-display { font-family: var(--font-display); }
+  button { transition: transform .14s ease, box-shadow .2s ease, background-color .18s ease, color .18s ease, border-color .18s ease, filter .18s ease; }
+  button:active { transform: scale(.97); }
+  input, textarea, select { transition: box-shadow .2s ease, border-color .18s ease; }
+  input:focus, textarea:focus, select:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); border-color: var(--accent); }
+}
+
+/* ── App shell ───────────────────────────────────────────── */
+.future-app { position: relative; }
+.header-glass {
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(14px) saturate(1.2); -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  box-shadow: 0 1px 0 0 var(--border), 0 10px 28px -22px rgba(23, 66, 43, 0.35);
+}
+.glass { background: var(--surface); }
+.btn-primary { background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow); }
+.btn-primary:hover { background: var(--accent-strong); }
+.btn-primary:disabled { opacity: .55; }
+
+/* ── Motion (subtle, professional) ───────────────────────── */
+@keyframes fk-rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes fk-pop { 0% { transform: scale(.85); } 60% { transform: scale(1.08); } 100% { transform: scale(1); } }
+@keyframes fk-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
+@keyframes fk-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+@keyframes fk-slide-up { from { opacity: 0; transform: translate(-50%, 12px); } to { opacity: 1; transform: translate(-50%, 0); } }
+@keyframes fk-bar-up { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes fk-spin { to { transform: rotate(360deg); } }
+
+.view-enter { animation: fk-rise .4s cubic-bezier(.22, .9, .3, 1) both; }
+.anim-slide-up { animation: fk-slide-up .35s cubic-bezier(.22, .9, .3, 1) both; }
+.anim-bar-up { animation: fk-bar-up .35s cubic-bezier(.22, .9, .3, 1) both; }
+.float-chip { animation: fk-float 5s ease-in-out infinite; }
+.spinner { width: 18px; height: 18px; border-radius: 999px; border: 2.5px solid color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor; animation: fk-spin .7s linear infinite; display: inline-block; }
+
+/* Availability status dot (calm and readable) */
+.status-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; flex-shrink: 0; }
+
+/* Product cards: gentle lift on hover, staggered entrance */
+.product-card {
+  animation: fk-rise .45s cubic-bezier(.22, .9, .3, 1) both;
+  transition: transform .25s cubic-bezier(.22, .9, .3, 1), box-shadow .25s ease, border-color .25s ease;
+  will-change: transform;
+}
+.product-card:hover { transform: translateY(-4px); border-color: var(--accent); box-shadow: var(--shadow); }
+.product-card:hover img { transform: scale(1.04); }
+.product-card img { transition: transform .5s cubic-bezier(.22, .9, .3, 1); }
+.product-grid > *:nth-child(2) { animation-delay: .04s; } .product-grid > *:nth-child(3) { animation-delay: .08s; }
+.product-grid > *:nth-child(4) { animation-delay: .12s; } .product-grid > *:nth-child(5) { animation-delay: .16s; }
+.product-grid > *:nth-child(6) { animation-delay: .2s; } .product-grid > *:nth-child(7) { animation-delay: .24s; }
+.product-grid > *:nth-child(8) { animation-delay: .28s; } .product-grid > *:nth-child(n+9) { animation-delay: .32s; }
+
+/* Offer ticker */
+.ticker-wrap { overflow: hidden; -webkit-mask-image: linear-gradient(90deg, transparent, black 6%, black 94%, transparent); mask-image: linear-gradient(90deg, transparent, black 6%, black 94%, transparent); }
+.ticker-track { display: flex; gap: 0; width: max-content; animation: fk-marquee 36s linear infinite; }
+.ticker-wrap:hover .ticker-track { animation-play-state: paused; }
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { scrollbar-width: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
