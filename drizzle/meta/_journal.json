@@ -29,6 +29,13 @@
       "when": 1796030406746,
       "tag": "0004_otp_payments_and_user_city",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1764595200000,
+      "tag": "0005_sessions_otp_admin",
+      "breakpoints": true
     }
   ]
 }
