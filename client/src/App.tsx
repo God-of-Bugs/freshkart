@@ -55,30 +55,34 @@ function availMeta(status: Product["availability"]): { label: string; color: str
   return { label: "Out of Stock", color: "var(--danger)" };
 }
 
-type Session = { userId: number; name: string; email: string; phone: string; address: string; city: string };
+type Session = { userId: number; name: string; email: string; phone: string; address: string; city: string; sessionToken: string };
 type View =
   | { kind: "home" } | { kind: "detail"; id: number } | { kind: "cart" }
   | { kind: "checkout" } | { kind: "success"; orderId: number; total: number; paymentLabel: string }
   | { kind: "wishlist" } | { kind: "orders" } | { kind: "account" } | { kind: "admin" };
 
-function getUserKey(): string {
-  try {
-    const s = localStorage.getItem("fk_session");
-    if (s) { const p = JSON.parse(s) as Session; return "user:" + p.userId; }
-    let g = localStorage.getItem("fk_guest");
-    if (!g) { g = "guest:" + Math.random().toString(36).slice(2, 10); localStorage.setItem("fk_guest", g); }
-    return g;
-  } catch { return "guest:anon"; }
+// Server-issued session token storage. The old client-trusted keys
+// (fk_session JSON, fk_guest Math.random key) are retired — identity now
+// comes only from the server (see the mount effect in App()).
+function getStoredToken(): string | null {
+  try { return localStorage.getItem("fk_token"); } catch { return null; }
 }
-function getSession(): Session | null {
-  try { const s = localStorage.getItem("fk_session"); return s ? (JSON.parse(s) as Session) : null; } catch { return null; }
+function getStoredGuestKey(): string | null {
+  try { return localStorage.getItem("fk_guest_key"); } catch { return null; }
+}
+function storeToken(token: string | null, guestKey: string | null) {
+  try {
+    if (token) localStorage.setItem("fk_token", token); else localStorage.removeItem("fk_token");
+    if (guestKey) localStorage.setItem("fk_guest_key", guestKey); else localStorage.removeItem("fk_guest_key");
+  } catch { /* ignore */ }
 }
 
 export function App() {
   const qc = useQueryClient();
   const [view, setView] = useState<View>({ kind: "home" });
-  const [session, setSession] = useState<Session | null>(() => getSession());
-  const [userKey, setUserKey] = useState<string>(() => getUserKey());
+  const [session, setSession] = useState<Session | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(() => getStoredToken());
+  const [guestKey, setGuestKey] = useState<string | null>(() => getStoredGuestKey());
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("All");
   const [sort, setSort] = useState<"popular" | "priceLow" | "priceHigh" | "rating" | "discount">("popular");
@@ -86,34 +90,83 @@ export function App() {
   const [toast, setToast] = useState("");
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 2600); return () => clearTimeout(t); }, [toast]);
+
+  // Bootstrap the server-side session on first load: retire the old
+  // client-trusted keys, validate a stored token via getMe, or start a
+  // guest session when there is no valid token.
+  useEffect(() => {
+    try { localStorage.removeItem("fk_session"); localStorage.removeItem("fk_guest"); } catch { /* ignore */ }
+    let cancelled = false;
+    const init = async () => {
+      const token = getStoredToken();
+      if (token) {
+        try {
+          const me = await api.getMe({ sessionToken: token });
+          if (!cancelled && me.signedIn) {
+            setSession({ userId: me.userId, name: me.name, email: me.email, phone: me.phone, address: me.address, city: me.city, sessionToken: token });
+            setSessionToken(token);
+            return;
+          }
+        } catch { /* invalid/expired token — fall through to a guest session */ }
+        if (!cancelled) { storeToken(null, null); setSessionToken(null); setGuestKey(null); }
+      }
+      try {
+        const g = await api.startGuestSession({});
+        if (cancelled) return;
+        storeToken(g.sessionToken, g.guestKey);
+        setSessionToken(g.sessionToken);
+        setGuestKey(g.guestKey);
+      } catch { /* offline — user queries stay disabled until a token exists */ }
+    };
+    void init();
+    return () => { cancelled = true; };
+  }, []);
   const go = (v: View) => { setView(v); window.scrollTo({ top: 0 }); };
   const city = session?.city ?? "";
 
   const productsQ = useQuery({ queryKey: ["products", search, category, sort, vegOnly, city], queryFn: () => api.listProducts({ search, category, vegOnly, sort, city }) });
-  const cartQ = useQuery({ queryKey: ["cart", userKey], queryFn: () => api.getCart({ userKey }) });
-  const wishQ = useQuery({ queryKey: ["wishlist", userKey], queryFn: () => api.getWishlist({ userKey }) });
-  const ordersQ = useQuery({ queryKey: ["orders", userKey], queryFn: () => api.listOrders({ userKey }), enabled: view.kind === "orders" || view.kind === "admin" });
+  const cartQ = useQuery({ queryKey: ["cart", sessionToken], queryFn: () => api.getCart({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken });
+  const wishQ = useQuery({ queryKey: ["wishlist", sessionToken], queryFn: () => api.getWishlist({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken });
+  const ordersQ = useQuery({ queryKey: ["orders", sessionToken], queryFn: () => api.listOrders({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken && (view.kind === "orders" || view.kind === "admin") });
 
   const cartQty = useMemo(() => { const m = new Map<number, number>(); for (const l of cartQ.data?.lines ?? []) m.set(l.productId, l.qty); return m; }, [cartQ.data]);
   const wishIds = useMemo(() => new Set(wishQ.data?.ids ?? []), [wishQ.data]);
 
   const setQty = useMutation({
-    mutationFn: async (v: { productId: number; qty: number }) => await api.setCartQty({ userKey, productId: v.productId, qty: v.qty }),
+    mutationFn: async (v: { productId: number; qty: number }) => await api.setCartQty({ sessionToken: sessionToken ?? "", productId: v.productId, qty: v.qty }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["cart"] }); },
     onError: (e) => setToast(e instanceof Error ? e.message : "Could not update the cart"),
   });
   const toggleWish = useMutation({
-    mutationFn: async (productId: number) => await api.toggleWishlist({ userKey, productId }),
+    mutationFn: async (productId: number) => await api.toggleWishlist({ sessionToken: sessionToken ?? "", productId }),
     onSuccess: (r) => { qc.invalidateQueries({ queryKey: ["wishlist"] }); setToast(r.inWishlist ? "Added to your wishlist" : "Removed from your wishlist"); },
     onError: (e) => setToast(e instanceof Error ? e.message : "Could not update the wishlist"),
   });
 
   const applySession = (s: Session | null) => {
     setSession(s);
-    try { if (s) localStorage.setItem("fk_session", JSON.stringify(s)); else localStorage.removeItem("fk_session"); } catch { /* ignore */ }
-    setUserKey(getUserKey());
+    if (s) {
+      storeToken(s.sessionToken, null);
+      setSessionToken(s.sessionToken);
+    } else {
+      // Sign out: revoke the server-side session, then start a fresh guest one.
+      const token = sessionToken;
+      if (token) void api.signOut({ sessionToken: token }).catch(() => {});
+      storeToken(null, null);
+      setSessionToken(null);
+      setGuestKey(null);
+      void api.startGuestSession({}).then((g) => {
+        storeToken(g.sessionToken, g.guestKey);
+        setSessionToken(g.sessionToken);
+        setGuestKey(g.guestKey);
+      }).catch(() => {});
+    }
     qc.invalidateQueries();
   };
+
+  // Payment seam (FIX_SPEC §9 C9): the deferred payment calls still take the
+  // legacy client key. Only those two calls use it.
+  const legacyUserKey = session ? "user:" + session.userId : (guestKey ?? "guest:anon");
 
   const cartCount = cartQ.data?.itemCount ?? 0;
 
@@ -179,7 +232,7 @@ export function App() {
             onShop={() => go({ kind: "home" })} onCheckout={() => go({ kind: "checkout" })} imgFor={imgFor} />
         )}
         {view.kind === "checkout" && (
-          <CheckoutView userKey={userKey} session={session} subtotal={cartQ.data?.subtotal ?? 0}
+          <CheckoutView userKey={legacyUserKey} session={session} subtotal={cartQ.data?.subtotal ?? 0}
             onDone={(orderId, total, paymentLabel) => go({ kind: "success", orderId, total, paymentLabel })}
             onBack={() => go({ kind: "cart" })} />
         )}
@@ -221,7 +274,7 @@ export function App() {
             )}
           </section>
         )}
-        {view.kind === "account" && <AccountView session={session} userKey={userKey} applySession={applySession} setToast={setToast} onOrders={() => go({ kind: "orders" })} />}
+        {view.kind === "account" && <AccountView session={session} guestKey={guestKey} applySession={applySession} setToast={setToast} onOrders={() => go({ kind: "orders" })} />}
         {view.kind === "admin" && <AdminView setToast={setToast} onOpen={(id) => go({ kind: "detail", id })} />}
       </main>
 
@@ -750,13 +803,12 @@ function CheckoutView({ userKey, session, subtotal, onDone, onBack }: {
 }
 
 /* ── Account (OTP login) ──────────────────── */
-function AccountView({ session, userKey, applySession, setToast, onOrders }: {
-  session: Session | null; userKey: string; applySession: (s: Session | null) => void; setToast: (s: string) => void; onOrders: () => void;
+function AccountView({ session, guestKey, applySession, setToast, onOrders }: {
+  session: Session | null; guestKey: string | null; applySession: (s: Session | null) => void; setToast: (s: string) => void; onOrders: () => void;
 }) {
   const qc = useQueryClient();
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
-  const [needsName, setNeedsName] = useState(false);
   const [step, setStep] = useState<"email" | "code">("email");
   const [code, setCode] = useState("");
   const [err, setErr] = useState("");
@@ -784,7 +836,6 @@ function AccountView({ session, userKey, applySession, setToast, onOrders }: {
     mutationFn: async () => await api.requestOtp({ email, name }),
     onSuccess: (r) => {
       if (r.ok) { setStep("code"); setErr(""); setCode(""); setResendIn(45); setExpiresIn(r.expiresInMinutes * 60); }
-      else if (r.needsName) { setNeedsName(true); setErr(r.message); }
       else setErr(r.message);
     },
     onError: (e) => setErr(e instanceof Error ? e.message : "Could not send the code. Please try again."),
@@ -794,19 +845,19 @@ function AccountView({ session, userKey, applySession, setToast, onOrders }: {
       const r = await api.verifyOtp({ email, code });
       // Carry the guest cart/wishlist into the account so nothing the
       // customer picked before signing in disappears at login.
-      if (r.ok && userKey.startsWith("guest:")) {
-        try { await api.mergeGuestData({ guestKey: userKey, userKey: "user:" + r.userId }); } catch { /* non-fatal: sign-in still succeeds */ }
+      if (r.ok && guestKey) {
+        try { await api.mergeGuestData({ guestToken: guestKey, sessionToken: r.sessionToken }); } catch { /* non-fatal: sign-in still succeeds */ }
       }
       return r;
     },
     onSuccess: (r) => {
-      if (r.ok) { applySession({ userId: r.userId, name: r.name, email: r.email, phone: r.phone, address: r.address, city: r.city }); setToast(r.message); }
+      if (r.ok) { applySession({ userId: r.userId, name: r.name, email: r.email, phone: r.phone, address: r.address, city: r.city, sessionToken: r.sessionToken }); setToast(r.message); }
       else setErr(r.message);
     },
     onError: (e) => setErr(e instanceof Error ? e.message : "Verification failed. Please try again."),
   });
   const saveAddr = useMutation({
-    mutationFn: async () => { if (!session) return { ok: false }; return await api.updateProfile({ userId: session.userId, phone: addrPhone, address: addr, city: addrCity }); },
+    mutationFn: async () => { if (!session) return { ok: false }; return await api.updateProfile({ sessionToken: session.sessionToken, phone: addrPhone, address: addr, city: addrCity }); },
     onSuccess: () => { if (session) applySession({ ...session, phone: addrPhone, address: addr, city: addrCity }); setToast("Delivery details saved"); qc.invalidateQueries(); },
     onError: (e) => setToast(e instanceof Error ? e.message : "Could not save"),
   });
@@ -857,7 +908,6 @@ function AccountView({ session, userKey, applySession, setToast, onOrders }: {
               onClick={() => {
                 setErr("");
                 if (!/^\S+@\S+\.\S+$/.test(email)) return setErr("Please enter a valid email address.");
-                if (needsName && name.trim().length < 2) return setErr("Please enter your name (at least 2 characters) so we can create your account.");
                 requestM.mutate();
               }}
               className="btn-primary w-full rounded-full font-extrabold py-4 disabled:opacity-50">
@@ -896,17 +946,42 @@ const IMAGE_SLUGS = ["hero", "banana", "apple", "mango", "tomato", "onion", "pot
 
 function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen: (id: number) => void }) {
   const qc = useQueryClient();
-  const statsQ = useQuery({ queryKey: ["adminStats"], queryFn: () => api.adminStats({}) });
+  const [adminToken, setAdminToken] = useState<string | null>(() => { try { return localStorage.getItem("fk_admin_token"); } catch { return null; } });
+  const [adminEmail, setAdminEmail] = useState("");
+  const [adminPassword, setAdminPassword] = useState("");
+  const [adminErr, setAdminErr] = useState("");
+  const statsQ = useQuery({ queryKey: ["adminStats"], queryFn: () => api.adminStats({ adminToken: adminToken ?? undefined }), enabled: !!adminToken });
   const productsQ = useQuery({ queryKey: ["products", "", "All", "popular", false, ""], queryFn: () => api.listProducts({ search: "", category: "All", vegOnly: false, sort: "popular", city: "" }) });
-  const storesQ = useQuery({ queryKey: ["adminStores"], queryFn: () => api.listStores({}) });
-  const stockQ = useQuery({ queryKey: ["adminStoreStock"], queryFn: () => api.adminStoreStock({}) });
+  const storesQ = useQuery({ queryKey: ["adminStores"], queryFn: () => api.listStores({ adminToken: adminToken ?? undefined }), enabled: !!adminToken });
+  const stockQ = useQuery({ queryKey: ["adminStoreStock"], queryFn: () => api.adminStoreStock({ adminToken: adminToken ?? undefined }), enabled: !!adminToken });
   const [form, setForm] = useState<AdminProductForm>(EMPTY_FORM);
   const [formErr, setFormErr] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
   const [stockStore, setStockStore] = useState<number>(0);
 
+  const loginM = useMutation({
+    mutationFn: async () => await api.adminLogin({ email: adminEmail, password: adminPassword }),
+    onSuccess: (r) => {
+      if (r.ok) {
+        try { localStorage.setItem("fk_admin_token", r.adminToken); } catch { /* ignore */ }
+        setAdminToken(r.adminToken);
+        setAdminErr("");
+        qc.invalidateQueries({ queryKey: ["adminStats"] });
+        qc.invalidateQueries({ queryKey: ["adminStores"] });
+        qc.invalidateQueries({ queryKey: ["adminStoreStock"] });
+      } else setAdminErr(r.message);
+    },
+    onError: (e) => setAdminErr(e instanceof Error ? e.message : "Admin sign-in failed."),
+  });
+  const adminSignOut = () => {
+    if (adminToken) void api.adminLogout({ adminToken }).catch(() => {});
+    try { localStorage.removeItem("fk_admin_token"); } catch { /* ignore */ }
+    setAdminToken(null);
+  };
+
   const saveM = useMutation({
     mutationFn: async () => await api.adminSaveProduct({
+      adminToken: adminToken ?? undefined,
       ...(form.id ? { id: form.id } : {}), name: form.name, brand: form.brand, description: form.description, category: form.category,
       price: parseInt(form.price, 10), mrp: parseInt(form.mrp || form.price, 10), unit: form.unit, stock: parseInt(form.stock, 10),
       imageSlug: form.imageSlug, isVeg: form.isVeg, featured: form.featured,
@@ -915,15 +990,32 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
     onError: (e) => setFormErr(e instanceof Error ? e.message : "Could not save the product"),
   });
   const delM = useMutation({
-    mutationFn: async (id: number) => await api.adminDeleteProduct({ id }),
+    mutationFn: async (id: number) => await api.adminDeleteProduct({ adminToken: adminToken ?? undefined, id }),
     onSuccess: () => { setToast("Product deleted"); setConfirmDelete(null); qc.invalidateQueries({ queryKey: ["products"] }); qc.invalidateQueries({ queryKey: ["adminStats"] }); qc.invalidateQueries({ queryKey: ["adminStoreStock"] }); },
     onError: (e) => setToast(e instanceof Error ? e.message : "Could not delete"),
   });
   const statusM = useMutation({
-    mutationFn: async (v: { orderId: number; status: "Placed" | "Packed" | "Out for Delivery" | "Delivered" | "Cancelled" }) => await api.adminSetOrderStatus(v),
+    mutationFn: async (v: { orderId: number; status: "Placed" | "Packed" | "Out for Delivery" | "Delivered" | "Cancelled" }) => await api.adminSetOrderStatus({ adminToken: adminToken ?? undefined, ...v }),
     onSuccess: () => { setToast("Order status updated"); qc.invalidateQueries({ queryKey: ["adminStats"] }); qc.invalidateQueries({ queryKey: ["orders"] }); },
     onError: (e) => setToast(e instanceof Error ? e.message : "Could not update the status"),
   });
+
+  if (!adminToken) {
+    return (
+      <section className="py-6 max-w-md mx-auto">
+        <h1 className="font-display text-2xl font-extrabold">Admin Sign In</h1>
+        <p className="text-[var(--dim)] text-sm mt-1">Only the store owner can open the admin panel.</p>
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-3">
+          <div><label htmlFor="ad-login-email" className="font-bold text-sm">Owner Email</label>
+            <input id="ad-login-email" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} placeholder="owner@example.com" type="email" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
+          <div><label htmlFor="ad-login-pass" className="font-bold text-sm">Owner Password</label>
+            <input id="ad-login-pass" value={adminPassword} onChange={(e) => setAdminPassword(e.target.value)} placeholder="Owner password" type="password" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
+          {adminErr && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{adminErr}</p>}
+          <button onClick={() => { setAdminErr(""); loginM.mutate(); }} disabled={loginM.isPending} className="btn-primary w-full rounded-full font-extrabold py-3 disabled:opacity-50" aria-label="Sign in as owner">{loginM.isPending ? "Signing in…" : "Sign In →"}</button>
+        </div>
+      </section>
+    );
+  }
 
   const s = statsQ.data;
   const submitForm = () => {
@@ -940,6 +1032,7 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
     <section className="py-6">
       <h1 className="font-display text-2xl font-extrabold">Admin Panel</h1>
       <p className="text-[var(--dim)] text-sm mt-1">The store control room — products, orders, payments and inventory across every city are managed here. Per-city stock details are visible only in this panel; customers only ever see availability for their own city.</p>
+      <button onClick={adminSignOut} className="rounded-full border border-[var(--border)] font-bold px-4 py-2 text-sm mt-3" aria-label="Sign out of admin">Sign Out</button>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5">
         <StatCard label="Total Products" value={String(s?.productCount ?? "…")} icon="📦" />
