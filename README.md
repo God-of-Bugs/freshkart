@@ -1,6 +1,6 @@
 # FreshKart
 
-FreshKart is a production-ready full-stack grocery and food store website.
+Full-stack grocery store — backend with admin auth + sessions; checkout runs in demo mode until live payment keys are connected.
 
 **Repository:** https://github.com/God-of-Bugs/freshkart
 

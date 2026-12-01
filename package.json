@@ -11,8 +11,10 @@
   },
   "dependencies": {
     "@hatch/space-sdk": "file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz",
+    "@libsql/client": "^0.15.0",
     "@tanstack/react-query": "5.100.10",
     "drizzle-orm": "0.45.2",
+    "nodemailer": "^6.9.16",
     "react": "19.2.5",
     "react-dom": "19.2.5",
     "recharts": "2.15.3",
