@@ -9,3 +9,6 @@ app.db-wal
 *.tsbuildinfo
 audits/
 .harness/
+
+# Generated Vercel function bundle (rebuilt by bun run build:vercel).
+api/actions.js
