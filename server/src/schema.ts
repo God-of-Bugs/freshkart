@@ -116,3 +116,42 @@ export const payments = sqliteTable("payments", {
   detail: text("detail").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
+
+// --- Backend security fix (2026-12-01): server-side sessions, admin auth,
+// OTP rate limits. See server/src/auth.ts. ---
+
+// Server-issued bearer tokens. One row per customer session (guest or
+// signed-in). Only the SHA-256 hash is stored, never the raw token.
+export const sessions = sqliteTable("sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tokenHash: text("token_hash").notNull().unique(),
+  userId: integer("user_id"),
+  guestKey: text("guest_key").notNull().default(""),
+  kind: text("kind", { enum: ["guest", "user"] }).notNull().default("guest"),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// Bearer tokens issued by adminLogin (env credentials). 12-hour expiry.
+export const adminSessions = sqliteTable("admin_sessions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tokenHash: text("token_hash").notNull().unique(),
+  email: text("email").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// Rate-limit log for requestOtp (3 codes/hour per email).
+export const otpRequests = sqliteTable("otp_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  email: text("email").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+});
+
+// Tiny key/value store. Holds `otp_hmac_secret` — the per-database HMAC
+// secret for OTP hashes (created once on first use when OTP_HMAC_SECRET
+// env is unset).
+export const appMeta = sqliteTable("app_meta", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});

@@ -2,13 +2,24 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { privileged } from "@space/privileged";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import * as schema from "./schema";
-
-function hashPw(pw: string): string {
-  let h = 5381;
-  const s = "fk-salt:" + pw;
-  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  return "h" + (h >>> 0).toString(36) + ":" + pw.length;
-}
+import {
+  adminCredentialsConfigured,
+  checkOtpRateLimit,
+  createAdminSession,
+  createSession,
+  generateOtpCode,
+  hashOtpCode,
+  newGuestKey,
+  otpCodeMatches,
+  recordOtpRequest,
+  registerFailedOtpAttempt,
+  requireAdmin,
+  requireSession,
+  resolveSession,
+  revokeAdminSession,
+  revokeSession,
+  verifyAdminPassword,
+} from "./auth";
 
 const availabilityEnum = z.enum(["in_stock", "low_stock", "out_of_stock"]);
 type Availability = z.infer<typeof availabilityEnum>;
@@ -255,21 +266,21 @@ export const Actions = {
   }),
 
   requestOtp: defineAction({
-    description: "Generates a 6-digit one-time login code for an email address and emails it straight to that address from the server, via the store owner's connected Gmail account — no background task or owner-side request is involved. The code itself is never returned to the caller. Valid for 10 minutes.",
+    description: "Generates a 6-digit one-time login code for an email address and emails it straight to that address from the server, via the store owner's connected Gmail account. The code itself is never returned to the caller. Valid for 10 minutes. Rate-limited: 3 codes/hour per email.",
     request: z.object({ email: z.string().trim().email().max(120), name: z.string().trim().max(60).default("") }),
     response: z.object({ ok: z.boolean(), needsName: z.boolean(), expiresInMinutes: z.number(), message: z.string() }),
     privileged: [privileged.sendOtpEmail],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const email = args.email.toLowerCase();
-      const existing = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
-      if (existing.length === 0 && args.name.trim().length < 2) {
-        return { ok: false, needsName: true, expiresInMinutes: 0, message: "This email is not registered yet. Please enter your name so we can create your account." };
+      // Rate limit FIRST, before any work that could reveal state.
+      const limit = await checkOtpRateLimit(ctx, email);
+      if (!limit.allowed) {
+        return { ok: false, needsName: false, expiresInMinutes: 0, message: limit.message };
       }
-      // Keep still-valid earlier codes working: email delivery can be slow,
-      // and if the customer taps "Resend", the first email may still arrive
-      // afterwards — invalidating it made a correct code look "incorrect".
-      // Only expired codes are cleared, and at most 2 earlier codes stay live.
+      // NO email-enumeration leak (M2): the response is identical whether the
+      // email is registered or not. New customers are created at verifyOtp
+      // time from the name stored on the code row ("" becomes "Customer").
       const prior = await db.select().from(schema.otpCodes).where(eq(schema.otpCodes.email, email)).orderBy(desc(schema.otpCodes.id));
       const nowMs = Date.now();
       const stillValid = prior.filter((r) => r.expiresAt.getTime() >= nowMs);
@@ -278,18 +289,12 @@ export const Actions = {
           await db.delete(schema.otpCodes).where(eq(schema.otpCodes.id, r.id));
         }
       }
-      const code = String(Math.floor(100000 + Math.random() * 900000));
-      await db.insert(schema.otpCodes).values({
-        email, codeHash: hashPw("otp:" + code), name: args.name.trim(),
+      const code = generateOtpCode(); // CSPRNG (was Math.random)
+      const inserted = await db.insert(schema.otpCodes).values({
+        email, codeHash: await hashOtpCode(ctx, code), name: args.name.trim(),
         expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-      });
-      // Deliver the code to the customer's inbox directly from the server
-      // through the owner's connected Gmail account. The code never appears
-      // in this action's response, so only someone who controls the inbox
-      // can sign in. This used to go through a spawned agent task, which
-      // surfaced as a request on the owner's side before every code could
-      // be sent — the owner asked for that step to be removed. The agent
-      // task remains only as a fallback if the direct send cannot run.
+      }).returning({ id: schema.otpCodes.id });
+      await recordOtpRequest(ctx, email);
       let emailed = false;
       try {
         const res = await ctx.executePrivileged(privileged.sendOtpEmail, { to: email, code });
@@ -298,75 +303,140 @@ export const Actions = {
         emailed = false;
       }
       if (!emailed) {
-        await ctx.agent.spawnTask(
-          `Send a FreshKart login email now. Steps: (1) Read the Gmail connector doc at /opt/hatch/connectors/gmail/CONNECTOR.md and follow it. (2) Using the connected Gmail account, send an email TO ${email} with subject "Your FreshKart login code" and body: "Your FreshKart one-time login code is ${code}. It is valid for 10 minutes. If you did not request this code, you can ignore this email." (3) If Gmail is not connected or the send fails, do not retry more than once; instead post one short message in the main chat telling the store owner that the login code for ${email} could not be emailed because Gmail is unavailable. Do not put the code itself in any chat message.`,
-          { dedupeKey: "otp-email:" + email + ":" + code },
-        );
+        // No fallback task carrying the code (M3): if the email could not be
+        // sent, the code is useless — delete it and say so plainly.
+        if (inserted[0]) await db.delete(schema.otpCodes).where(eq(schema.otpCodes.id, inserted[0].id));
+        return { ok: false, needsName: false, expiresInMinutes: 0, message: "We could not send the code right now. Please try again in a moment." };
       }
-      return { ok: true, needsName: false, expiresInMinutes: 10, message: emailed ? "Your 6-digit login code has been emailed to " + email + "." : "Your 6-digit login code is on its way to " + email + "." };
+      return { ok: true, needsName: false, expiresInMinutes: 10, message: "A 6-digit login code has been sent to " + email + ". It is valid for 10 minutes." };
     },
   }),
 
   verifyOtp: defineAction({
-    description: "Verifies a one-time login code and returns the signed-in customer, creating the account on first login.",
+    description: "Verifies a one-time login code and returns the signed-in customer plus a session token, creating the account on first login.",
     request: z.object({ email: z.string().trim().email().max(120), code: z.string().trim().length(6) }),
-    response: z.object({ ok: z.boolean(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string(), message: z.string() }),
+    response: z.object({ ok: z.boolean(), sessionToken: z.string(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string(), message: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const email = args.email.toLowerCase();
-      const fail = { ok: false, userId: 0, name: "", email, phone: "", address: "", city: "", message: "" };
-      // A customer may hold more than one live code (original + resend), and
-      // either email may be the one they read — accept any unexpired code.
+      const fail = { ok: false, sessionToken: "", userId: 0, name: "", email, phone: "", address: "", city: "", message: "" };
       const rows = await db.select().from(schema.otpCodes).where(eq(schema.otpCodes.email, email)).orderBy(desc(schema.otpCodes.id)).limit(5);
       const nowMs = Date.now();
       const active = rows.filter((r) => r.expiresAt.getTime() >= nowMs);
       if (rows.length > 0 && active.length === 0) { await db.delete(schema.otpCodes).where(eq(schema.otpCodes.email, email)); return { ...fail, message: "This code has expired. Please request a new one." }; }
       if (active.length === 0) return { ...fail, message: "No code was requested for this email. Please request a new code." };
-      const match = active.find((r) => r.codeHash === hashPw("otp:" + args.code));
-      if (!match) {
-        const latest = active[0];
-        if (!latest) return { ...fail, message: "No code was requested for this email. Please request a new code." };
-        if (latest.attempts >= 5) { await db.delete(schema.otpCodes).where(eq(schema.otpCodes.id, latest.id)); return { ...fail, message: "Too many incorrect attempts. Please request a new code." }; }
-        await db.update(schema.otpCodes).set({ attempts: latest.attempts + 1 }).where(eq(schema.otpCodes.id, latest.id));
-        return { ...fail, message: "Incorrect code. Please check and try again." };
+      let match: (typeof active)[number] | undefined;
+      for (const r of active) {
+        if (await otpCodeMatches(ctx, args.code, r.codeHash)) { match = r; break; }
       }
-      const otp = match;
+      if (!match) {
+        const lockedOut = await registerFailedOtpAttempt(ctx, email);
+        return { ...fail, message: lockedOut ? "Too many incorrect attempts. Please request a new code." : "Incorrect code. Please check and try again." };
+      }
       await db.delete(schema.otpCodes).where(eq(schema.otpCodes.email, email));
       const users = await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1);
       let u = users[0];
       if (!u) {
-        const res = await db.insert(schema.users).values({ name: otp.name || "Customer", email, passwordHash: "", phone: "", address: "", city: "" }).returning();
+        const res = await db.insert(schema.users).values({ name: match.name || "Customer", email, passwordHash: "", phone: "", address: "", city: "" }).returning();
         u = res[0];
       }
       if (!u) return { ...fail, message: "Something went wrong. Please try again." };
+      const sessionToken = await createSession(ctx, { userId: u.id });
       ctx.invalidateQueries();
-      return { ok: true, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city, message: "Welcome, " + u.name + "!" };
+      return { ok: true, sessionToken, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city, message: "Welcome, " + u.name + "!" };
+    },
+  }),
+
+  startGuestSession: defineAction({
+    description: "Creates a guest session and returns its token. Call once on first load when the visitor has no session yet.",
+    request: z.object({}),
+    response: z.object({ sessionToken: z.string(), guestKey: z.string() }),
+    async handler(ctx) {
+      const guestKey = newGuestKey();
+      const sessionToken = await createSession(ctx, { guestKey });
+      return { sessionToken, guestKey };
+    },
+  }),
+
+  getMe: defineAction({
+    description: "Returns the signed-in customer's profile for a valid session token, or signedIn:false.",
+    request: z.object({ sessionToken: z.string().max(200) }),
+    response: z.object({ signedIn: z.boolean(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string() }),
+    async handler(ctx, args) {
+      const ident = await resolveSession(ctx, args.sessionToken);
+      if (!ident || ident.kind !== "user") return { signedIn: false, userId: 0, name: "", email: "", phone: "", address: "", city: "" };
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.users).where(eq(schema.users.id, ident.userId)).limit(1);
+      const u = rows[0];
+      if (!u) return { signedIn: false, userId: 0, name: "", email: "", phone: "", address: "", city: "" };
+      return { signedIn: true, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city };
+    },
+  }),
+
+  signOut: defineAction({
+    description: "Revokes a session token (sign out).",
+    request: z.object({ sessionToken: z.string().max(200) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await revokeSession(ctx, args.sessionToken);
+      return { ok: true };
+    },
+  }),
+
+  adminLogin: defineAction({
+    description: "Owner sign-in for the admin panel (standalone deploy). In the Hatch-hosted app the platform owner check is used instead. Returns a 12-hour admin token.",
+    request: z.object({ email: z.string().trim().email().max(120), password: z.string().min(1).max(200) }),
+    response: z.object({ ok: z.boolean(), adminToken: z.string(), message: z.string() }),
+    async handler(ctx, args) {
+      const fail = { ok: false, adminToken: "", message: "Invalid admin email or password." };
+      // Run the scrypt check even when the email mismatches, so the timing
+      // does not reveal whether the email is the admin email.
+      const emailOk = adminCredentialsConfigured() && args.email.toLowerCase() === (process.env.ADMIN_EMAIL ?? "").toLowerCase();
+      const pwOk = await verifyAdminPassword(args.password);
+      if (!emailOk || !pwOk) return fail;
+      const adminToken = await createAdminSession(ctx, args.email.toLowerCase());
+      return { ok: true, adminToken, message: "Welcome back, owner." };
+    },
+  }),
+
+  adminLogout: defineAction({
+    description: "Revokes an admin session token.",
+    request: z.object({ adminToken: z.string().max(200) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      await revokeAdminSession(ctx, args.adminToken);
+      return { ok: true };
     },
   }),
 
   mergeGuestData: defineAction({
     description: "Moves a guest session's cart and wishlist into the signed-in customer's account right after login, merging quantities and skipping duplicates, so items added before sign-in are not lost.",
-    request: z.object({ guestKey: z.string().min(1).max(120), userKey: z.string().min(1).max(120) }),
+    request: z.object({ guestToken: z.string().max(200), sessionToken: z.string().max(200) }),
     response: z.object({ ok: z.boolean(), movedCart: z.number(), movedWishlist: z.number() }),
     async handler(ctx, args) {
-      if (args.guestKey === args.userKey || !args.guestKey.startsWith("guest:")) return { ok: true, movedCart: 0, movedWishlist: 0 };
+      const guest = await resolveSession(ctx, args.guestToken);
+      const user = await resolveSession(ctx, args.sessionToken);
+      if (guest?.kind !== "guest" || user?.kind !== "user") return { ok: true, movedCart: 0, movedWishlist: 0 };
+      const guestKey = guest.key;
+      const userKey = user.key;
       const db = ctx.db<typeof schema>();
       let movedCart = 0;
-      const guestCart = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, args.guestKey));
+      const guestCart = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, guestKey));
       for (const g of guestCart) {
-        const own = await db.select().from(schema.cartItems).where(and(eq(schema.cartItems.userKey, args.userKey), eq(schema.cartItems.productId, g.productId))).limit(1);
+        const own = await db.select().from(schema.cartItems).where(and(eq(schema.cartItems.userKey, userKey), eq(schema.cartItems.productId, g.productId))).limit(1);
         if (own[0]) await db.update(schema.cartItems).set({ qty: Math.min(20, own[0].qty + g.qty) }).where(eq(schema.cartItems.id, own[0].id));
-        else await db.insert(schema.cartItems).values({ userKey: args.userKey, productId: g.productId, qty: g.qty });
+        else await db.insert(schema.cartItems).values({ userKey, productId: g.productId, qty: g.qty });
         await db.delete(schema.cartItems).where(eq(schema.cartItems.id, g.id));
         movedCart++;
       }
       let movedWishlist = 0;
-      const guestWish = await db.select().from(schema.wishlistItems).where(eq(schema.wishlistItems.userKey, args.guestKey));
+      const guestWish = await db.select().from(schema.wishlistItems).where(eq(schema.wishlistItems.userKey, guestKey));
       for (const g of guestWish) {
-        const own = await db.select().from(schema.wishlistItems).where(and(eq(schema.wishlistItems.userKey, args.userKey), eq(schema.wishlistItems.productId, g.productId))).limit(1);
-        if (!own[0]) { await db.insert(schema.wishlistItems).values({ userKey: args.userKey, productId: g.productId }); movedWishlist++; }
+        const own = await db.select().from(schema.wishlistItems).where(and(eq(schema.wishlistItems.userKey, userKey), eq(schema.wishlistItems.productId, g.productId))).limit(1);
+        if (!own[0]) { await db.insert(schema.wishlistItems).values({ userKey, productId: g.productId }); movedWishlist++; }
         await db.delete(schema.wishlistItems).where(eq(schema.wishlistItems.id, g.id));
       }
+      await revokeSession(ctx, args.guestToken);
       if (movedCart > 0 || movedWishlist > 0) ctx.invalidateQueries();
       return { ok: true, movedCart, movedWishlist };
     },
@@ -374,11 +444,13 @@ export const Actions = {
 
   updateProfile: defineAction({
     description: "Updates a customer's saved phone, delivery address and city. The city decides which store's availability the customer sees.",
-    request: z.object({ userId: z.number().int().positive(), phone: z.string().trim().max(15), address: z.string().trim().max(300), city: z.string().trim().max(60).default("") }),
+    request: z.object({ sessionToken: z.string().max(200), phone: z.string().trim().max(15), address: z.string().trim().max(300), city: z.string().trim().max(60).default("") }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
+      if (ident.kind !== "user") return { ok: false };
       const db = ctx.db<typeof schema>();
-      await db.update(schema.users).set({ phone: args.phone, address: args.address, city: args.city }).where(eq(schema.users.id, args.userId));
+      await db.update(schema.users).set({ phone: args.phone, address: args.address, city: args.city }).where(eq(schema.users.id, ident.userId));
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -386,11 +458,12 @@ export const Actions = {
 
   getCart: defineAction({
     description: "Returns the cart lines, totals and savings for a user key.",
-    request: z.object({ userKey: z.string().min(1).max(120) }),
+    request: z.object({ sessionToken: z.string().max(200) }),
     response: z.object({ lines: z.array(cartLine), subtotal: z.number(), mrpTotal: z.number(), itemCount: z.number() }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const items = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, args.userKey));
+      const items = await db.select().from(schema.cartItems).where(eq(schema.cartItems.userKey, ident.key));
       if (items.length === 0) return { lines: [], subtotal: 0, mrpTotal: 0, itemCount: 0 };
       const prods = await db.select().from(schema.products).where(inArray(schema.products.id, items.map((i) => i.productId)));
       const byId = new Map(prods.map((p) => [p.id, p]));
@@ -401,17 +474,18 @@ export const Actions = {
 
   setCartQty: defineAction({
     description: "Sets the quantity of a product in the cart (0 removes it).",
-    request: z.object({ userKey: z.string().min(1).max(120), productId: z.number().int().positive(), qty: z.number().int().min(0).max(20) }),
+    request: z.object({ sessionToken: z.string().max(200), productId: z.number().int().positive(), qty: z.number().int().min(0).max(20) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const existing = await db.select().from(schema.cartItems).where(and(eq(schema.cartItems.userKey, args.userKey), eq(schema.cartItems.productId, args.productId))).limit(1);
+      const existing = await db.select().from(schema.cartItems).where(and(eq(schema.cartItems.userKey, ident.key), eq(schema.cartItems.productId, args.productId))).limit(1);
       if (args.qty === 0) {
         if (existing[0]) await db.delete(schema.cartItems).where(eq(schema.cartItems.id, existing[0].id));
       } else if (existing[0]) {
         await db.update(schema.cartItems).set({ qty: args.qty }).where(eq(schema.cartItems.id, existing[0].id));
       } else {
-        await db.insert(schema.cartItems).values({ userKey: args.userKey, productId: args.productId, qty: args.qty });
+        await db.insert(schema.cartItems).values({ userKey: ident.key, productId: args.productId, qty: args.qty });
       }
       ctx.invalidateQueries();
       return { ok: true };
@@ -420,11 +494,12 @@ export const Actions = {
 
   clearCart: defineAction({
     description: "Empties the cart for a user key.",
-    request: z.object({ userKey: z.string().min(1).max(120) }),
+    request: z.object({ sessionToken: z.string().max(200) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      await db.delete(schema.cartItems).where(eq(schema.cartItems.userKey, args.userKey));
+      await db.delete(schema.cartItems).where(eq(schema.cartItems.userKey, ident.key));
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -432,11 +507,12 @@ export const Actions = {
 
   getWishlist: defineAction({
     description: "Returns wishlist product ids and products for a user key.",
-    request: z.object({ userKey: z.string().min(1).max(120) }),
+    request: z.object({ sessionToken: z.string().max(200) }),
     response: z.object({ ids: z.array(z.number()), products: z.array(productOut) }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const items = await db.select().from(schema.wishlistItems).where(eq(schema.wishlistItems.userKey, args.userKey));
+      const items = await db.select().from(schema.wishlistItems).where(eq(schema.wishlistItems.userKey, ident.key));
       const ids = items.map((i) => i.productId);
       if (ids.length === 0) return { ids: [], products: [] };
       const prods = await db.select().from(schema.products).where(inArray(schema.products.id, ids));
@@ -446,13 +522,14 @@ export const Actions = {
 
   toggleWishlist: defineAction({
     description: "Adds a product to the wishlist, or removes it if already present.",
-    request: z.object({ userKey: z.string().min(1).max(120), productId: z.number().int().positive() }),
+    request: z.object({ sessionToken: z.string().max(200), productId: z.number().int().positive() }),
     response: z.object({ ok: z.boolean(), inWishlist: z.boolean() }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const existing = await db.select().from(schema.wishlistItems).where(and(eq(schema.wishlistItems.userKey, args.userKey), eq(schema.wishlistItems.productId, args.productId))).limit(1);
+      const existing = await db.select().from(schema.wishlistItems).where(and(eq(schema.wishlistItems.userKey, ident.key), eq(schema.wishlistItems.productId, args.productId))).limit(1);
       if (existing[0]) { await db.delete(schema.wishlistItems).where(eq(schema.wishlistItems.id, existing[0].id)); ctx.invalidateQueries(); return { ok: true, inWishlist: false }; }
-      await db.insert(schema.wishlistItems).values({ userKey: args.userKey, productId: args.productId });
+      await db.insert(schema.wishlistItems).values({ userKey: ident.key, productId: args.productId });
       ctx.invalidateQueries();
       return { ok: true, inWishlist: true };
     },
@@ -549,11 +626,12 @@ export const Actions = {
 
   listOrders: defineAction({
     description: "Lists orders for a user key, newest first, with their items.",
-    request: z.object({ userKey: z.string().min(1).max(120) }),
+    request: z.object({ sessionToken: z.string().max(200) }),
     response: z.object({ orders: z.array(orderOut) }),
     async handler(ctx, args) {
+      const ident = await requireSession(ctx, args.sessionToken);
       const db = ctx.db<typeof schema>();
-      const rows = await db.select().from(schema.orders).where(eq(schema.orders.userKey, args.userKey)).orderBy(desc(schema.orders.id)).limit(30);
+      const rows = await db.select().from(schema.orders).where(eq(schema.orders.userKey, ident.key)).orderBy(desc(schema.orders.id)).limit(30);
       const out = [];
       for (const o of rows) out.push(await toOrder(ctx, o));
       return { orders: out };
@@ -562,9 +640,10 @@ export const Actions = {
 
   adminStats: defineAction({
     description: "Returns admin dashboard stats: product count, order count, revenue and low-stock items.",
-    request: z.object({}),
+    request: z.object({ adminToken: z.string().max(200).optional() }),
     response: z.object({ productCount: z.number(), orderCount: z.number(), revenue: z.number(), userCount: z.number(), lowStock: z.array(productOut), recentOrders: z.array(orderOut) }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
       const prods = await db.select().from(schema.products);
@@ -586,6 +665,7 @@ export const Actions = {
   adminSaveProduct: defineAction({
     description: "Creates a product, or updates it when id is given (admin panel).",
     request: z.object({
+      adminToken: z.string().max(200).optional(),
       id: z.number().int().positive().optional(),
       name: z.string().trim().min(2).max(80), brand: z.string().trim().min(1).max(60),
       description: z.string().trim().max(500).default(""), category: z.string().trim().min(2).max(60),
@@ -595,6 +675,7 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), id: z.number() }),
     async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
       const vals = { name: args.name, brand: args.brand, description: args.description, category: args.category, price: args.price, mrp: Math.max(args.mrp, args.price), unit: args.unit, stock: args.stock, imageSlug: args.imageSlug || "hero", isVeg: args.isVeg ? 1 : 0, featured: args.featured ? 1 : 0 };
       if (args.id) { await db.update(schema.products).set(vals).where(eq(schema.products.id, args.id)); await syncStoreStock(ctx, args.id, args.stock); ctx.invalidateQueries(); return { ok: true, id: args.id }; }
@@ -608,9 +689,10 @@ export const Actions = {
 
   adminDeleteProduct: defineAction({
     description: "Deletes a product by id (admin panel).",
-    request: z.object({ id: z.number().int().positive() }),
+    request: z.object({ adminToken: z.string().max(200).optional(), id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
       await db.delete(schema.products).where(eq(schema.products.id, args.id));
       await db.delete(schema.storeStock).where(eq(schema.storeStock.productId, args.id));
@@ -623,14 +705,15 @@ export const Actions = {
 
   listStores: defineAction({
     description: "Admin only: lists fulfilment stores with per-store in-stock / out-of-stock product counts. Other cities' stock details are never exposed to customers.",
-    request: z.object({}),
+    request: z.object({ adminToken: z.string().max(200).optional() }),
     response: z.object({
       stores: z.array(z.object({
         id: z.number(), name: z.string(), area: z.string(), city: z.string(), address: z.string(), lat: z.number(), lng: z.number(),
         totalProducts: z.number(), inStockProducts: z.number(), lowStockProducts: z.number(), outOfStockProducts: z.number(),
       })),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
       const stores = await ensureStores(ctx);
@@ -652,11 +735,12 @@ export const Actions = {
 
   adminStoreStock: defineAction({
     description: "Admin only: full per-product, per-store stock matrix across every city, for inventory management.",
-    request: z.object({}),
+    request: z.object({ adminToken: z.string().max(200).optional() }),
     response: z.object({
       rows: z.array(z.object({ productId: z.number(), productName: z.string(), storeId: z.number(), storeName: z.string(), city: z.string(), qty: z.number(), status: availabilityEnum })),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
       const stores = await ensureStores(ctx);
@@ -678,9 +762,10 @@ export const Actions = {
 
   adminSetOrderStatus: defineAction({
     description: "Updates an order's delivery status (admin panel).",
-    request: z.object({ orderId: z.number().int().positive(), status: z.enum(["Placed", "Packed", "Out for Delivery", "Delivered", "Cancelled"]) }),
+    request: z.object({ adminToken: z.string().max(200).optional(), orderId: z.number().int().positive(), status: z.enum(["Placed", "Packed", "Out for Delivery", "Delivered", "Cancelled"]) }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
       await db.update(schema.orders).set({ status: args.status }).where(eq(schema.orders.id, args.orderId));
       ctx.invalidateQueries();
