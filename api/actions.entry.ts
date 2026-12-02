@@ -9,7 +9,7 @@
  * environment (`server/.generated/privileged.contract`) does not exist
  * outside Hatch.
  *
- * Runtime: plain Node (Vercel `nodejs20.x`). No Bun APIs are used here or
+ * Runtime: plain Node (Vercel default runtime). No Bun APIs are used here or
  * in anything it imports — the deploy logic lives in
  * `server/src/deploy-core.ts` (DB, SMTP OTP email, action context,
  * dispatch, lazy migrations).
