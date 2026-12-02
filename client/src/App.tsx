@@ -172,34 +172,47 @@ export function App() {
 
   return (
     <div className="future-app min-h-screen bg-[var(--bg)] text-[var(--text)] pb-24 lg:pb-10">
-      {/* ── Header ─────────────────────────────── */}
-      <header className="header-glass sticky top-0 z-40 border-b border-[var(--border)] pt-safe">
-        <div className="max-w-6xl mx-auto px-4 py-3">
-          <div className="flex items-center gap-3">
+      {/* ── Lime ticker strip ─────────────────────── */}
+      <div className="ht-strip" aria-hidden="true">
+        <div className="ht-strip-track">
+          {[0, 1].map((n) => (
+            <span key={n}>
+              {["Free delivery over ₹499", "Harvested at 5 AM today", "At your door in 30 minutes", "Not fresh? Instant refund"].map((t) => (
+                <span key={t}>{t} <i>✦</i></span>
+              ))}
+            </span>
+          ))}
+        </div>
+      </div>
+      {/* ── Header: floating pill, scrolls away (not sticky) ── */}
+      <header className="ht-site">
+        <div className="max-w-6xl mx-auto">
+          <div className="ht-header-in">
             <button aria-label="FreshKart home" onClick={() => go({ kind: "home" })} className="text-left shrink-0">
-              <span className="font-display font-extrabold text-[22px] tracking-tight text-[var(--accent)]">Fresh<span className="text-[var(--text)]">Kart</span></span>
-              <span className="block text-[11px] text-[var(--dim)] -mt-0.5">Groceries in 30 minutes · Free delivery over ₹499</span>
+              <span className="font-display ht-brand-name">Fresh<span className="ht-brand-kart">Kart</span></span>
+              <span className="block ht-brand-tag">Groceries in 30 minutes</span>
             </button>
-            <div className="flex-1 hidden md:block">
-              <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" className="w-full rounded-full border border-[var(--border)] bg-[var(--surface2)] px-5 py-2.5 text-sm outline-none" />
+            <button aria-label={`Deliver to ${city || "set your location"}`} onClick={() => go({ kind: "account" })} className="ht-loc-btn max-sm:hidden">
+              <span aria-hidden>📍</span>
+              <span className="text-left"><span className="ht-loc-main">{city || "Set your location"}</span><br /><span className="ht-loc-sub">Tap to choose where to deliver</span></span>
+            </button>
+            <div className="ht-search flex-1 hidden md:flex">
+              <span aria-hidden>🔍</span>
+              <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" />
             </div>
             <nav className="flex items-center gap-1 ml-auto" aria-label="Main">
-              {session && (
-                <button aria-label={`Deliver to ${city || "set your location"}`} onClick={() => go({ kind: "account" })} className="max-sm:hidden flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs font-bold text-[var(--dim)]">
-                  <span aria-hidden>📍</span>{city || "Set location"}
-                </button>
-              )}
               <HeaderBtn label="Wishlist" icon="❤️" badge={wishIds.size} onClick={() => go({ kind: "wishlist" })} active={view.kind === "wishlist"} />
               <HeaderBtn label="Orders" icon="📦" onClick={() => go({ kind: "orders" })} active={view.kind === "orders"} />
               <HeaderBtn label="Admin" icon="⚙️" onClick={() => go({ kind: "admin" })} active={view.kind === "admin"} />
               <HeaderBtn label={session ? (session.name.split(" ")[0] ?? "Account") : "Login"} icon="👤" onClick={() => go({ kind: "account" })} active={view.kind === "account"} />
-              <button aria-label="Open cart" onClick={() => go({ kind: "cart" })} className="btn-primary relative ml-1 rounded-full font-bold px-4 py-2.5 text-sm min-h-[2.75rem]">
-                🛒 Cart{cartCount > 0 ? ` · ${cartCount}` : ""}
+              <button aria-label="Open cart" onClick={() => go({ kind: "cart" })} className="ht-cart-btn">
+                🛒 Cart{cartCount > 0 && <span className="ht-cart-count">{cartCount}</span>}
               </button>
             </nav>
-          </div>
-          <div className="mt-2 md:hidden">
-            <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" className="w-full rounded-full border border-[var(--border)] bg-[var(--surface2)] px-4 py-2.5 text-sm outline-none" />
+            <div className="ht-search md:hidden w-full">
+              <span aria-hidden>🔍</span>
+              <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" />
+            </div>
           </div>
         </div>
       </header>
@@ -278,6 +291,8 @@ export function App() {
         {view.kind === "admin" && <AdminView setToast={setToast} onOpen={(id) => go({ kind: "detail", id })} />}
       </main>
 
+      <Footer categories={productsQ.data?.categories ?? ["All"]} onCategory={(c) => { setCategory(c); go({ kind: "home" }); }} setToast={setToast} />
+
       {/* Mobile cart bar + bottom nav */}
       {cartCount > 0 && view.kind !== "cart" && view.kind !== "checkout" && (
         <button aria-label="View cart and checkout" onClick={() => go({ kind: "cart" })} className="anim-bar-up btn-primary fixed bottom-16 lg:hidden left-4 right-4 z-40 rounded-2xl font-bold py-3.5 px-5 flex justify-between shadow-xl">
@@ -294,7 +309,7 @@ export function App() {
         </div>
       </nav>
 
-      {toast && <div role="status" className="anim-slide-up fixed bottom-32 lg:bottom-8 left-1/2 -translate-x-1/2 z-50 border border-[var(--border)] bg-[var(--text)] text-[var(--bg)] font-semibold text-sm px-5 py-3 rounded-full shadow-2xl max-w-[90vw] text-center">{toast}</div>}
+      {toast && <div role="status" className="anim-slide-up fixed bottom-32 lg:bottom-8 left-1/2 -translate-x-1/2 z-50 border-[1.5px] border-[var(--lime)] bg-[var(--text)] text-[var(--bg)] font-semibold text-sm px-5 py-3 rounded-full shadow-2xl max-w-[90vw] text-center">{toast}</div>}
     </div>
   );
 }
@@ -303,7 +318,7 @@ function HeaderBtn({ label, icon, onClick, active, badge }: { label: string; ico
   return (
     <button aria-label={label} onClick={onClick} className={`relative max-sm:hidden flex flex-col items-center px-2.5 py-1.5 rounded-xl text-[11px] font-semibold min-w-[3.25rem] ${active ? "text-[var(--accent)] bg-[var(--surface2)]" : "text-[var(--dim)]"}`}>
       <span className="text-lg leading-none" aria-hidden>{icon}</span>{label}
-      {badge != null && badge > 0 && <span className="absolute top-0 right-1 bg-[var(--accent2)] text-white text-[10px] font-bold rounded-full px-1.5 py-0.5">{badge}</span>}
+      {badge != null && badge > 0 && <span className="absolute top-0 right-1 bg-[var(--tomato)] text-white text-[10px] font-extrabold rounded-full min-w-[17px] h-[17px] flex items-center justify-center px-1 border-[1.5px] border-white">{badge}</span>}
     </button>
   );
 }
@@ -332,28 +347,55 @@ function HomeView(props: {
   onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void;
 }) {
   const featured = props.products.filter((p) => p.featured);
+  const scrollToShop = () => { document.getElementById("ht-shop")?.scrollIntoView({ behavior: "smooth", block: "start" }); };
+  const justArrived = featured[0];
   return (
     <div>
-      <section className="relative mt-4 rounded-3xl overflow-hidden min-h-[220px] sm:min-h-[280px] flex items-end" aria-label="Fresh groceries banner">
-        <img src={heroImg} alt="A colourful market stall of fresh vegetables and fruit" className="absolute inset-0 w-full h-full object-cover" />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
-        <div className="relative p-5 sm:p-8 text-white max-w-xl">
-          <p className="float-chip inline-block font-display font-bold text-[var(--gold)] text-xs sm:text-sm bg-black/40 border border-white/25 rounded-full px-3 py-1.5 backdrop-blur">Fresh stock, updated every morning</p>
-          <h1 className="font-display text-3xl sm:text-5xl font-extrabold leading-tight mt-2">Fresh groceries,<br />delivered to your door.</h1>
-          <p className="text-white/85 text-sm sm:text-base mt-2">Vegetables, dairy, staples and snacks — free delivery on orders over ₹499, in as little as 30 minutes.</p>
+      {/* ── Hero: harvest board (arch photo + rotating badge) ── */}
+      <section className="ht-hero" aria-label="Fresh groceries">
+        <div className="ht-hero-text">
+          <span className="ht-hero-badge">Live now · Morning harvest is in</span>
+          <h1 className="ht-h1 font-display">Morning-<span className="ht-outline">fresh,</span><br />market-honest,<br /><em>home in 30 min.</em></h1>
+          <p className="ht-hero-copy">FreshKart is not a warehouse dump — your vegetables, dairy and staples are picked fresh every morning from your nearest store, quality-checked by hand, and rushed to your door in as little as 30 minutes.</p>
+          <div className="ht-hero-cta">
+            <button className="ht-btn ht-btn-primary" onClick={scrollToShop}>Shop today's harvest →</button>
+            <button className="ht-btn ht-btn-ghost" onClick={props.onSetLocation}>Change delivery location</button>
+          </div>
+          <div className="ht-harvest-note" aria-label="Today at FreshKart">
+            <div><span>Harvested</span><b>5:00 AM</b></div>
+            <div><span>Avg. delivery</span><b>30 min</b></div>
+            <div><span>Rated by you</span><b>4.8 / 5 ★</b></div>
+          </div>
+          <div className="ht-hero-stats">
+            <div><b>{props.products.length}</b><span>Fresh picks daily</span></div>
+            <div><b>{CITIES.length} cities</b><span>Live stock, per city</span></div>
+            <div><b>₹499+</b><span>Free delivery</span></div>
+          </div>
+        </div>
+        <div className="ht-arch-wrap">
+          <div className="ht-arch-img"><img src={heroImg} alt="A colourful market stall of fresh vegetables and fruit" /></div>
+          <div className="ht-spin-badge" aria-hidden="true">
+            <svg viewBox="0 0 120 120"><defs><path id="htCircPath" d="M60,60 m-46,0 a46,46 0 1,1 92,0 a46,46 0 1,1 -92,0" /></defs><circle cx="60" cy="60" r="58" fill="#FFFDF4" stroke="#0C3520" strokeWidth="1.5" /><text fontSize="12.5" fontWeight="800" letterSpacing="3.5" fill="#0C3520"><textPath href="#htCircPath">FRESH • DAILY • FRESHKART • </textPath></text></svg>
+            <span className="ht-spin-core">🌿</span>
+          </div>
+          <div className="ht-float-card ht-fc1"><span>Just arrived</span><b>{justArrived ? `${justArrived.name} · ${inr(justArrived.price)}` : "Desi Tomatoes · ₹32"}</b></div>
+          <div className="ht-float-card ht-fc2"><span>Delivery promise</span><b>Packed fresh · at your door in ~30 min</b></div>
         </div>
       </section>
 
-      <div className="ticker-wrap mt-3 rounded-full border border-[var(--border)] bg-[var(--surface)] py-2" aria-hidden>
-        <div className="ticker-track font-display text-[11px] sm:text-xs font-bold tracking-wide text-[var(--accent)]">
-          {[0, 1].map((n) => (
-            <span key={n} className="flex shrink-0">
-              {["30-minute delivery", "Free delivery over ₹499", "100% freshness guarantee", "New deals every day", "Secure online payments", "Easy returns & instant refunds"].map((t) => (
-                <span key={t} className="mx-5 whitespace-nowrap">{t} <span className="text-[var(--accent2)]">·</span></span>
-              ))}
-            </span>
-          ))}
-        </div>
+      {/* ── Trust: numbered tickets ── */}
+      <div className="ht-trust" aria-label="Why FreshKart">
+        {[
+          { no: "01", icon: "🚚", title: "Free delivery over ₹499", sub: "₹40 delivery fee below that" },
+          { no: "02", icon: "🌿", title: "100% freshness guarantee", sub: "Not fresh? Instant refund" },
+          { no: "03", icon: "🛡️", title: "Secure online payments", sub: "UPI, cards and cash on delivery" },
+          { no: "04", icon: "↩️", title: "Easy returns", sub: "Instant refunds, no questions" },
+        ].map((t) => (
+          <div key={t.no} className="ht-trust-item" data-no={t.no}>
+            <span className="ht-trust-ic" aria-hidden>{t.icon}</span>
+            <div><b>{t.title}</b><span>{t.sub}</span></div>
+          </div>
+        ))}
       </div>
 
       {props.signedIn && !props.city && (
@@ -366,30 +408,31 @@ function HomeView(props: {
         <p className="mt-3 text-sm text-[var(--dim)]">Showing availability for <strong className="text-[var(--text)]">📍 {props.city}</strong> — stock at your nearest FreshKart store.</p>
       )}
 
-      <div className="flex gap-2 overflow-x-auto no-scrollbar py-4 -mx-4 px-4" role="tablist" aria-label="Categories">
-        {props.categories.map((c) => (
-          <button key={c} role="tab" aria-selected={props.category === c} aria-label={`Category ${c}`} onClick={() => props.setCategory(c)}
-            className={`shrink-0 rounded-full px-4 py-2.5 text-sm font-bold border min-h-[2.75rem] ${props.category === c ? "bg-[var(--accent)] text-[var(--on-accent)] border-[var(--accent)]" : "bg-[var(--surface)] border-[var(--border)]"}`}>
-            {CATEGORY_ICONS[c] ?? "🛍️"} {c}
-          </button>
-        ))}
-      </div>
+      <div className="ht-controls" id="ht-shop">
+        <div className="ht-chips" role="tablist" aria-label="Categories">
+          {props.categories.map((c) => (
+            <button key={c} role="tab" aria-selected={props.category === c} aria-label={`Category ${c}`} onClick={() => props.setCategory(c)}
+              className={`ht-chip ${props.category === c ? "active" : ""}`}>
+              {CATEGORY_ICONS[c] ?? "🛍️"} {c}
+            </button>
+          ))}
+        </div>
 
-      <div className="flex flex-wrap items-center gap-2 pb-2">
-        <label className="flex items-center gap-2 bg-[var(--surface)] border border-[var(--border)] rounded-full px-4 py-2 text-sm font-semibold cursor-pointer min-h-[2.75rem]">
-          <input type="checkbox" aria-label="Vegetarian products only" checked={props.vegOnly} onChange={(e) => props.setVegOnly(e.target.checked)} className="w-4 h-4 accent-green-700" /> Veg only
-        </label>
-        <label className="flex items-center gap-2 bg-[var(--surface)] border border-[var(--border)] rounded-full px-4 py-2 text-sm font-semibold min-h-[2.75rem]">
-          Sort:
-          <select aria-label="Sort products" value={props.sort} onChange={(e) => props.setSort(e.target.value as typeof props.sort)} className="bg-transparent font-bold outline-none">
-            <option value="popular">Popular</option>
-            <option value="priceLow">Price: Low to High</option>
-            <option value="priceHigh">Price: High to Low</option>
-            <option value="rating">Top Rated</option>
-            <option value="discount">Biggest Discount</option>
-          </select>
-        </label>
-        <span className="text-sm text-[var(--dim)] ml-auto" role="status">{props.products.length} products</span>
+        <div className="flex flex-wrap items-center gap-3 mt-3">
+          <button type="button" className="ht-veg-toggle" aria-pressed={props.vegOnly} onClick={() => props.setVegOnly(!props.vegOnly)}>
+            <span className="ht-veg-track" aria-hidden /><span className="ht-veg-dot" aria-hidden />Veg only
+          </button>
+          <label className="ht-sort-wrap">Sort:
+            <select aria-label="Sort products" value={props.sort} onChange={(e) => props.setSort(e.target.value as typeof props.sort)}>
+              <option value="popular">Popular</option>
+              <option value="priceLow">Price: Low to High</option>
+              <option value="priceHigh">Price: High to Low</option>
+              <option value="rating">Top Rated</option>
+              <option value="discount">Biggest Discount</option>
+            </select>
+          </label>
+          <span className="text-sm text-[var(--dim)] ml-auto font-bold" role="status">{props.products.length} products</span>
+        </div>
       </div>
 
       {props.loading && <p className="py-16 text-center text-[var(--dim)]">Loading fresh stock…</p>}
@@ -399,8 +442,8 @@ function HomeView(props: {
       )}
 
       {props.category === "All" && !props.search && featured.length > 0 && (
-        <section className="mt-4" aria-label="Today's best deals">
-          <h2 className="font-display text-xl sm:text-2xl font-extrabold">Today's Best Deals</h2>
+        <section className="ht-block" aria-label="Today's best deals">
+          <div className="ht-section-head"><span className="ht-sec-index">01</span><div><h2 className="font-display">Today's Best Deals</h2><p>Biggest savings, refreshed daily — hand-picked this morning</p></div></div>
           <div className="flex gap-3 sm:gap-4 overflow-x-auto no-scrollbar py-4 -mx-4 px-4 snap-x">
             {featured.map((p) => (
               <div key={p.id} className="w-[240px] sm:w-[270px] shrink-0 snap-start">
@@ -412,8 +455,8 @@ function HomeView(props: {
       )}
 
       {props.products.length > 0 && (
-        <section className="mt-2" aria-label="All products">
-          <h2 className="font-display text-xl sm:text-2xl font-extrabold">{props.category === "All" ? "All Products" : props.category}</h2>
+        <section className="ht-block" aria-label="All products">
+          <div className="ht-section-head"><span className="ht-sec-index">02</span><div><h2 className="font-display">{props.category === "All" ? "All Products" : props.category}</h2><p>{props.category === "All" ? "Showing stock for your delivery location only" : `${props.products.length} products in ${props.category}`}</p></div></div>
           <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4">
             {props.products.map((p) => (
               <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} />
@@ -421,52 +464,92 @@ function HomeView(props: {
           </div>
         </section>
       )}
-
-      <section className="grid sm:grid-cols-3 gap-3 my-6" aria-label="Our promises">
-        <Promise icon="🚀" title="30-Minute Delivery" sub="Pick a slot and your order arrives on time." />
-        <Promise icon="🌿" title="Freshness Guaranteed" sub="Not happy with the quality? Instant refund, no questions asked." />
-        <Promise icon="💸" title="Everyday Low Prices" sub="Below MRP on every product, every day." />
-      </section>
     </div>
   );
 }
-function Promise({ icon, title, sub }: { icon: string; title: string; sub: string }) {
-  return <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-4 flex gap-3"><span className="text-2xl" aria-hidden>{icon}</span><div><p className="font-bold text-sm">{title}</p><p className="text-[var(--dim)] text-xs mt-0.5">{sub}</p></div></div>;
+/* ── Footer: forest, giant outline word ───── */
+function Footer(props: { categories: string[]; onCategory: (c: string) => void; setToast: (t: string) => void }) {
+  const year = new Date().getFullYear();
+  const shop = ["All", ...props.categories.filter((c) => c !== "All")];
+  const support = ["Track your order", "Delivery info", "Refund policy", "Help centre"];
+  const company = ["About FreshKart", "Careers", "Sell on FreshKart", "Press"];
+  return (
+    <footer className="ht-footer">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6">
+        <span className="ht-footer-word" aria-hidden>FreshKart</span>
+        <div className="ht-footer-grid">
+          <div>
+            <b>Shop</b>
+            {shop.map((c) => (
+              <button key={c} onClick={() => props.onCategory(c)}>{c}</button>
+            ))}
+          </div>
+          <div>
+            <b>Help</b>
+            {support.map((c) => (
+              <button key={c} onClick={() => props.setToast(`${c} — coming soon`)}>{c}</button>
+            ))}
+          </div>
+          <div>
+            <b>Company</b>
+            {company.map((c) => (
+              <button key={c} onClick={() => props.setToast(`${c} — coming soon`)}>{c}</button>
+            ))}
+          </div>
+        </div>
+        <div className="ht-footer-bar">
+          <span>© {year} FreshKart. All rights reserved.</span>
+          <span>All prices include taxes.</span>
+        </div>
+      </div>
+    </footer>
+  );
 }
 
-/* ── Product card ─────────────────────────── */
+/* ── Product card: harvest ticket ───────────── */
 export function ProductCard({ p, qty, wished, onQty, onWish, onOpen }: { p: Product; qty: number; wished: boolean; onQty: (q: number) => void; onWish: () => void; onOpen: () => void }) {
   const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
   const effStock = p.localQty ?? p.stock;
   const meta = availMeta(p.availability);
   return (
-    <article className="product-card glass border border-[var(--border)] rounded-3xl overflow-hidden flex flex-col h-full">
-      <div className="relative">
-        <button aria-label={`View details of ${p.name}`} onClick={onOpen} className="block w-full">
-          <img src={imgFor(p.imageSlug)} alt={p.name} loading="lazy" className="w-full aspect-[4/3] object-cover" />
+    <article className="product-card flex flex-col h-full">
+      <div className="ht-card-img">
+        <button aria-label={`View details of ${p.name}`} onClick={onOpen} className="block w-full h-full">
+          <img src={imgFor(p.imageSlug)} alt={p.name} loading="lazy" className="w-full h-full object-cover" />
         </button>
-        {off > 0 && <span className="absolute top-2 left-2 bg-[var(--accent2)] text-white text-[11px] font-extrabold px-2 py-1 rounded-full">{off}% OFF</span>}
-        <button aria-label={wished ? `Remove ${p.name} from wishlist` : `Add ${p.name} to wishlist`} onClick={onWish} className="absolute top-2 right-2 bg-white/95 rounded-full w-9 h-9 flex items-center justify-center shadow text-base">{wished ? "❤️" : "🤍"}</button>
-        <span className="absolute bottom-2 left-2 bg-white/95 text-[11px] font-bold px-2 py-0.5 rounded-full">⭐ {p.rating.toFixed(1)}</span>
+        {off > 0 && <span className="ht-off-badge">{off}% OFF</span>}
+        <button aria-label={wished ? `Remove ${p.name} from wishlist` : `Add ${p.name} to wishlist`} onClick={onWish} className="ht-wish-btn">{wished ? "❤️" : "🤍"}</button>
       </div>
-      <div className="p-3 flex flex-col flex-1">
+      <div className="ht-card-body">
         <p className="text-[11px] font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.brand}</p>
         <button onClick={onOpen} className="text-left font-bold text-[15px] leading-snug mt-0.5 hover:text-[var(--accent)]" aria-label={`${p.name} details`}>{p.name}</button>
         <p className="text-xs text-[var(--dim)] mt-0.5">{p.unit}{effStock > 0 && effStock < 10 ? ` · Only ${effStock} left` : ""}</p>
+        <p className="text-[11px] text-[var(--dim)] mt-1 flex items-center gap-1">
+          <span className="text-amber-500" aria-hidden>★</span>
+          <span>{p.rating.toFixed(1)} rating</span>
+        </p>
         <p className="flex items-center gap-1.5 text-[11px] font-bold mt-1.5">
           <span className="status-dot" style={{ background: meta.color }} aria-hidden />
           <span style={{ color: meta.color }}>{meta.label}</span>
           {p.localStoreName && <span className="text-[var(--dim)] font-semibold truncate">· at {p.localStoreName}</span>}
         </p>
-        <div className="mt-auto pt-3 flex items-end justify-between gap-2">
+        <div className="mt-auto pt-2 flex items-end justify-between gap-2">
           <div><span className="font-extrabold text-lg">{inr(p.price)}</span>{p.mrp > p.price && <span className="text-[var(--dim)] line-through text-xs ml-1.5">{inr(p.mrp)}</span>}</div>
-          {effStock === 0 ? <span className="text-[var(--danger)] font-bold text-sm">Out of Stock</span> : qty === 0 ? (
-            <button aria-label={`Add ${p.name} to cart`} onClick={() => onQty(1)} className="btn-primary rounded-full font-extrabold px-5 py-2 text-sm min-h-[2.5rem]">ADD +</button>
+        </div>
+        <div className="ht-receipt-div" aria-hidden />
+        <div className="pt-1">
+          {effStock === 0 ? (
+            <div className="w-full rounded-full border border-[var(--line)] bg-[var(--surface2)] text-center font-bold text-sm py-2 text-[var(--dim)]">Out of Stock</div>
+          ) : qty === 0 ? (
+            <button aria-label={`Add ${p.name} to cart`} onClick={() => onQty(1)} className="ht-btn ht-btn-primary w-full py-2 text-sm">ADD +</button>
           ) : (
-            <div className="flex items-center gap-1 bg-[var(--accent)] text-[var(--on-accent)] rounded-full px-1 py-1">
-              <button aria-label={`Decrease quantity of ${p.name}`} onClick={() => onQty(qty - 1)} className="w-8 h-8 font-extrabold text-lg">−</button>
-              <span className="font-extrabold min-w-[1.25rem] text-center" aria-label={`Quantity ${qty}`}>{qty}</span>
-              <button aria-label={`Increase quantity of ${p.name}`} onClick={() => onQty(Math.min(qty + 1, effStock))} className="w-8 h-8 font-extrabold text-lg">+</button>
+            <div className="flex items-center justify-between gap-2">
+              <button aria-label={`Add more ${p.name} to cart`} onClick={() => onQty(Math.min(qty + 1, effStock))} className="ht-btn ht-btn-primary flex-1 py-2 text-sm">ADD ({qty}) →</button>
+              <span className="ht-stepper">
+                <button aria-label={`Decrease quantity of ${p.name}`} onClick={() => onQty(qty - 1)}>−</button>
+                <b aria-label={`Quantity ${qty}`}>{qty}</b>
+                <button aria-label={`Increase quantity of ${p.name}`} onClick={() => onQty(Math.min(qty + 1, effStock))}>+</button>
+              </span>
             </div>
           )}
         </div>
@@ -547,8 +630,10 @@ function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpe
             {qty > 0 && <button onClick={onCart} className="rounded-full bg-[var(--accent2)] text-white font-extrabold px-8 py-3.5">Go to Checkout →</button>}
             <button aria-label="Toggle wishlist" onClick={() => onWish(p.id)} className="rounded-full border border-[var(--border)] font-bold px-6 py-3.5">{wishIds.has(p.id) ? "❤️ Wishlisted" : "🤍 Wishlist"}</button>
           </div>
-          <div className="grid grid-cols-3 gap-2 mt-7 text-center">
-            <Promise icon="🚀" title="30 min" sub="Fast delivery" /><Promise icon="🌿" title="Fresh" sub="Quality checked" /><Promise icon="↩️" title="Easy Returns" sub="Instant refund" />
+          <div className="ht-trust mt-7">
+            <div className="ht-trust-item" data-no="01"><span className="ht-trust-ic" aria-hidden>🚀</span><div><b>30 min</b><span>Fast delivery</span></div></div>
+            <div className="ht-trust-item" data-no="02"><span className="ht-trust-ic" aria-hidden>🌿</span><div><b>Fresh</b><span>Quality checked</span></div></div>
+            <div className="ht-trust-item" data-no="03"><span className="ht-trust-ic" aria-hidden>↩️</span><div><b>Easy Returns</b><span>Instant refund</span></div></div>
           </div>
         </div>
       </div>
