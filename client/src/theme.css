@@ -254,3 +254,92 @@
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* ── Product card body / foot / rating (match the approved static design) ── */
+.ht-card-body { padding: 13px 6px 14px; display: flex; flex-direction: column; gap: 5px; flex: 1; }
+.ht-card-cat { font-size: .66rem; font-weight: 800; letter-spacing: .09em; text-transform: uppercase; color: var(--green); }
+.ht-card-rating { display: flex; align-items: center; gap: 5px; font-size: .78rem; font-weight: 700; color: var(--ink-2); }
+.ht-stars { color: #E9A13B; letter-spacing: 1px; font-size: .72rem; }
+.ht-card-foot { margin-top: auto; padding-top: 11px; border-top: 1.5px dashed var(--line); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ht-add-btn { background: var(--forest); color: #fff; font-weight: 800; font-size: .85rem; letter-spacing: .05em; padding: 0 20px; border-radius: 999px; min-height: 2.65rem; border: 1.5px solid var(--forest); transition: background .15s, color .15s, transform .12s; }
+.ht-add-btn:hover { background: var(--lime); color: var(--lime-ink); }
+.ht-add-btn:active { transform: scale(.93); }
+.ht-add-btn:disabled { background: #C9D4C9; cursor: not-allowed; }
+.ht-notify-btn { border: 1.5px solid var(--forest); background: #fff; font-weight: 700; font-size: .82rem; padding: 0 14px; border-radius: 999px; min-height: 2.65rem; color: var(--ink-2); }
+.ht-notify-btn:hover { background: var(--sun-soft); }
+
+/* ── Signed-in user chip (replaces the Login button, as on the static site) ── */
+.ht-user-chip { display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border: 1.5px solid var(--forest); border-radius: 999px; background: var(--lime); font-weight: 800; font-size: .85rem; color: var(--lime-ink); }
+.ht-user-avatar { width: 32px; height: 32px; border-radius: 50%; background: var(--forest); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: .85rem; flex: none; }
+
+/* ── Empty state (dashed ticket card, as on the static site) ── */
+.ht-empty-state { text-align: center; padding: 52px 20px; background: #fff; border: 1.5px dashed #A9BFA0; border-radius: var(--radius); color: var(--dim); }
+.ht-empty-state b { display: block; color: var(--text); font-size: 1.05rem; margin-bottom: 5px; font-family: var(--font-display); }
+
+/* ── Footer grid + bottom bar (match the static site's 4-column footer) ── */
+.ht-footer-grid { display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap: 28px; padding: 30px 0 28px; }
+.ht-footer-grid p { font-size: .87rem; margin: 0; max-width: 34ch; }
+.ht-footer-grid ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+.ht-footer-grid ul button { color: #C9D8CC; font-size: .87rem; padding: 4px 0; min-height: 2rem; text-align: left; }
+.ht-footer-grid ul button:hover { color: var(--lime); }
+.ht-footer-grid .ht-brand-name { color: #fff; }
+.ht-footer-grid .ht-brand-kart { color: #7BD79B; background: none; padding: 0; margin-left: 0; }
+.ht-footer-bar { border-top: 1px solid rgba(255,255,255,.14); padding: 16px 0 22px; font-size: .8rem; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+/* ── Drawers + modals (same pattern as the static site) ── */
+@keyframes ht-drawer-in { from { transform: translateX(105%); } to { transform: translateX(0); } }
+@keyframes ht-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ht-sheet-up { from { transform: translateY(34px); opacity: .3; } to { transform: none; opacity: 1; } }
+.ht-scrim { position: fixed; inset: 0; background: rgba(14,26,17,.5); z-index: 80; animation: ht-fade-in .22s ease both; }
+.ht-drawer { position: fixed; top: 0; right: 0; height: 100dvh; width: min(430px, 100vw); background: #FBFCF7; z-index: 90; display: flex; flex-direction: column; box-shadow: var(--shadow-lg); border-left: 2px solid var(--forest); animation: ht-drawer-in .32s cubic-bezier(.22,1.2,.36,1) both; }
+.ht-drawer-wide { width: min(480px, 100vw); }
+.ht-drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 20px; border-bottom: 1.5px dashed var(--line); flex: none; }
+.ht-drawer-head h3 { margin: 0; font-size: 1.15rem; font-weight: 800; font-family: var(--font-display); }
+.ht-drawer-head p { margin: 2px 0 0; font-size: .8rem; color: var(--dim); }
+.ht-drawer-body { flex: 1; overflow-y: auto; padding: 16px 20px; }
+.ht-drawer-foot { border-top: 1.5px solid var(--forest); padding: 16px 20px; background: #fff; flex: none; }
+.ht-icon-btn { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: #fff; border: 1.5px solid var(--forest); flex: none; transition: transform .15s, background .15s; font-size: 1rem; font-weight: 800; }
+.ht-icon-btn:hover { background: var(--lime); transform: rotate(90deg); }
+.ht-modal-scrim { position: fixed; inset: 0; background: rgba(14,26,17,.54); z-index: 100; display: flex; align-items: flex-end; justify-content: center; padding: 0; animation: ht-fade-in .22s ease both; }
+.ht-modal { background: #FBFCF7; width: min(480px, 100vw); max-height: 92dvh; overflow-y: auto; border-radius: 24px 24px 0 0; border: 2px solid var(--forest); border-bottom: 0; padding: 26px 24px 30px; animation: ht-sheet-up .38s cubic-bezier(.22,1.25,.36,1) both; position: relative; }
+.ht-modal-wide { width: min(560px, 100vw); }
+.ht-modal-close { position: absolute; top: 14px; right: 14px; z-index: 2; }
+@media (min-width: 640px) {
+  .ht-modal-scrim { align-items: center; padding: 20px; }
+  .ht-modal { border-radius: 24px; border-bottom: 2px solid var(--forest); box-shadow: var(--hard); }
+}
+
+/* ── Drawer rows: cart / wishlist items, free-delivery bar, bill, order cards ── */
+.ht-cart-item { display: flex; gap: 12px; padding: 12px 0; border-bottom: 1.5px dashed var(--line); }
+.ht-cart-item img { width: 62px; height: 62px; border-radius: 13px; object-fit: cover; flex: none; border: 1px solid rgba(12,53,32,.15); }
+.ht-ci-main { flex: 1; min-width: 0; }
+.ht-ci-name { font-weight: 700; font-size: .9rem; line-height: 1.3; }
+.ht-ci-unit { font-size: .76rem; color: var(--dim); }
+.ht-ci-row { display: flex; align-items: center; justify-content: space-between; margin-top: 7px; gap: 8px; }
+.ht-ci-price { font-weight: 800; font-size: .92rem; font-family: var(--font-display); }
+.ht-free-bar { background: var(--green-soft); border: 1.5px solid rgba(12,53,32,.2); border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; }
+.ht-free-bar p { margin: 0 0 8px; font-size: .82rem; font-weight: 700; color: var(--green-dark); }
+.ht-free-bar .bar { height: 9px; border-radius: 5px; background: #CFE3D2; overflow: hidden; }
+.ht-free-bar .fill { height: 100%; border-radius: 5px; background: repeating-linear-gradient(-45deg, var(--green) 0 10px, #0E8C46 10px 20px); transition: width .5s cubic-bezier(.22,1,.36,1); }
+.ht-bill { display: grid; gap: 7px; font-size: .9rem; margin-bottom: 14px; }
+.ht-bill .row { display: flex; justify-content: space-between; color: var(--ink-2); }
+.ht-bill .row.total { font-weight: 800; color: var(--text); font-size: 1rem; border-top: 1.5px dashed var(--line); padding-top: 9px; font-family: var(--font-display); }
+.ht-bill .free { color: var(--green); font-weight: 800; }
+.ht-order-card { border: 1.5px solid var(--forest); border-radius: 16px; padding: 15px; margin-bottom: 12px; background: #fff; box-shadow: 3px 3px 0 rgba(12,53,32,.16); }
+.ht-order-card .oc-head { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 7px; }
+.ht-order-card .oc-head b { font-size: .92rem; font-family: var(--font-display); }
+.ht-status-pill { background: var(--sun-soft); color: var(--amber); border: 1px solid var(--sun); font-size: .7rem; font-weight: 800; padding: 4px 9px; border-radius: 999px; white-space: nowrap; }
+.ht-order-card p { margin: 0; font-size: .83rem; color: var(--dim); }
+.ht-order-card .oc-total { margin-top: 8px; font-weight: 800; font-size: .92rem; color: var(--text); }
+
+/* ── Responsive: match the static site's breakpoints ── */
+@media (max-width: 1020px) {
+  .ht-footer-grid { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 760px) {
+  .ht-card-body { padding: 10px 4px 11px; }
+  .ht-add-btn { padding: 0 14px; }
+}
+@media (max-width: 420px) {
+  .ht-footer-grid { grid-template-columns: 1fr; }
+}

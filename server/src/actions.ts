@@ -149,8 +149,42 @@ const CATALOG: Array<{ name: string; brand: string; description: string; categor
   { name: "Raw Organic Honey", brand: "Forest Gold", description: "Unprocessed raw honey from forest apiaries. No added sugar, NMR-tested purity.", category: "Atta, Rice & Dal", price: 349, mrp: 450, unit: "500 g", stock: 45, rating: 4.8, imageSlug: "honey", isVeg: true, featured: true },
 ];
 
+// Idempotent repair for duplicate products. The seed catalog holds 24 unique
+// products, but two cold starts can race the empty-check in ensureSeed and
+// insert the catalog twice, leaving 48 rows (each product twice). Runs on
+// every ensureSeed call and is a no-op when no name has more than one row.
+// For each duplicated name it keeps the row referenced by an order or a cart
+// item when one exists, otherwise the lowest id, and deletes the other rows
+// with that name. Wishlist entries pointing at a deleted row are re-pointed
+// at the kept row (nothing is lost); the deleted rows' derived per-store
+// stock rows are removed with them (the kept row keeps its own).
+export async function dedupeProducts(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select({ id: schema.products.id, name: schema.products.name }).from(schema.products).orderBy(schema.products.id);
+  const byName = new Map<string, number[]>();
+  for (const r of rows) {
+    const ids = byName.get(r.name) ?? [];
+    ids.push(r.id);
+    byName.set(r.name, ids);
+  }
+  const dupNames = [...byName.entries()].filter(([, ids]) => ids.length > 1);
+  if (dupNames.length === 0) return;
+  const orderRefs = await db.select({ productId: schema.orderItems.productId }).from(schema.orderItems);
+  const cartRefs = await db.select({ productId: schema.cartItems.productId }).from(schema.cartItems);
+  const referenced = new Set([...orderRefs, ...cartRefs].map((r) => r.productId));
+  for (const [, ids] of dupNames) {
+    const keep = ids.find((id) => referenced.has(id)) ?? ids[0]!;
+    const remove = ids.filter((id) => id !== keep);
+    if (remove.length === 0) continue;
+    await db.update(schema.wishlistItems).set({ productId: keep }).where(inArray(schema.wishlistItems.productId, remove));
+    await db.delete(schema.storeStock).where(inArray(schema.storeStock.productId, remove));
+    await db.delete(schema.products).where(inArray(schema.products.id, remove));
+  }
+}
+
 async function ensureSeed(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
+  await dedupeProducts(ctx);
   const existing = await db.select({ id: schema.products.id }).from(schema.products).limit(1);
   if (existing.length === 0) {
     await db.insert(schema.products).values(CATALOG.map((p) => ({ ...p, isVeg: p.isVeg ? 1 : 0, featured: p.featured ? 1 : 0 })));

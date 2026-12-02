@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -44,10 +44,6 @@ export function imgFor(slug: string): string { return IMAGES[slug] ?? heroImg; }
 
 const inr = (n: number) => "₹" + n.toLocaleString("en-IN");
 const CITIES = ["Mumbai", "Bengaluru", "New Delhi", "Kolkata"];
-const CATEGORY_ICONS: Record<string, string> = {
-  "All": "🛒", "Fruits & Vegetables": "🥦", "Dairy & Eggs": "🥛", "Bakery": "🍞",
-  "Atta, Rice & Dal": "🌾", "Snacks": "🍟", "Beverages": "🧃",
-};
 
 function availMeta(status: Product["availability"]): { label: string; color: string } {
   if (status === "in_stock") return { label: "In Stock", color: "var(--success)" };
@@ -56,10 +52,11 @@ function availMeta(status: Product["availability"]): { label: string; color: str
 }
 
 type Session = { userId: number; name: string; email: string; phone: string; address: string; city: string; sessionToken: string };
-type View =
-  | { kind: "home" } | { kind: "detail"; id: number } | { kind: "cart" }
-  | { kind: "checkout" } | { kind: "success"; orderId: number; total: number; paymentLabel: string }
-  | { kind: "wishlist" } | { kind: "orders" } | { kind: "account" } | { kind: "admin" };
+// The page behind the overlays is only ever home or a product detail —
+// cart, wishlist, orders, account and admin live in drawers/modals now,
+// exactly like the approved static site.
+type View = { kind: "home" } | { kind: "detail"; id: number };
+type PanelKind = "cart" | "wishlist" | "orders" | "admin";
 
 // Server-issued session token storage. The old client-trusted keys
 // (fk_session JSON, fk_guest Math.random key) are retired — identity now
@@ -80,6 +77,12 @@ function storeToken(token: string | null, guestKey: string | null) {
 export function App() {
   const qc = useQueryClient();
   const [view, setView] = useState<View>({ kind: "home" });
+  // Overlay panels (same pattern as the static site): one drawer/modal at a
+  // time slides over the shop instead of replacing the page.
+  const [panel, setPanel] = useState<PanelKind | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [success, setSuccess] = useState<{ orderId: number; total: number; paymentLabel: string } | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(() => getStoredToken());
   const [guestKey, setGuestKey] = useState<string | null>(() => getStoredGuestKey());
@@ -121,13 +124,52 @@ export function App() {
     void init();
     return () => { cancelled = true; };
   }, []);
-  const go = (v: View) => { setView(v); window.scrollTo({ top: 0 }); };
+  const closeOverlays = () => { setPanel(null); setAccountOpen(false); setCheckoutOpen(false); setSuccess(null); };
+  const go = (v: View) => { closeOverlays(); setView(v); window.scrollTo({ top: 0 }); };
+  // Tapping a product opens its detail; tapping the same product again
+  // closes it (the double-tap bug: a second tap used to do nothing).
+  const openProduct = (id: number) => {
+    if (view.kind === "detail" && view.id === id) go({ kind: "home" });
+    else go({ kind: "detail", id });
+  };
+  // Nav buttons toggle their panel: one tap opens it, tapping the same
+  // button again closes it (the static site's drawer toggle-close).
+  const togglePanel = (p: PanelKind) => {
+    if (panel === p) { setPanel(null); return; }
+    setAccountOpen(false); setCheckoutOpen(false); setSuccess(null);
+    setPanel(p);
+  };
+  const toggleAccount = () => {
+    if (accountOpen) { setAccountOpen(false); return; }
+    setPanel(null); setCheckoutOpen(false); setSuccess(null);
+    setAccountOpen(true);
+  };
+  const openCheckout = () => {
+    setPanel(null); setAccountOpen(false); setSuccess(null);
+    setCheckoutOpen(true);
+  };
+  const closeCheckout = () => { setCheckoutOpen(false); setSuccess(null); };
   const city = session?.city ?? "";
 
   const productsQ = useQuery({ queryKey: ["products", search, category, sort, vegOnly, city], queryFn: () => api.listProducts({ search, category, vegOnly, sort, city }) });
   const cartQ = useQuery({ queryKey: ["cart", sessionToken], queryFn: () => api.getCart({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken });
   const wishQ = useQuery({ queryKey: ["wishlist", sessionToken], queryFn: () => api.getWishlist({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken });
-  const ordersQ = useQuery({ queryKey: ["orders", sessionToken], queryFn: () => api.listOrders({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken && (view.kind === "orders" || view.kind === "admin") });
+  const ordersQ = useQuery({ queryKey: ["orders", sessionToken], queryFn: () => api.listOrders({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken && panel === "orders" });
+
+  // Lock the page scroll while a drawer/modal is open, and let Escape close
+  // the topmost overlay (same as the static site).
+  useEffect(() => {
+    if (!panel && !accountOpen && !checkoutOpen) return;
+    document.body.style.overflow = "hidden";
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (checkoutOpen) closeCheckout();
+      else if (accountOpen) setAccountOpen(false);
+      else setPanel(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => { document.body.style.overflow = ""; document.removeEventListener("keydown", onKey); };
+  }, [panel, accountOpen, checkoutOpen]);
 
   const cartQty = useMemo(() => { const m = new Map<number, number>(); for (const l of cartQ.data?.lines ?? []) m.set(l.productId, l.qty); return m; }, [cartQ.data]);
   const wishIds = useMemo(() => new Set(wishQ.data?.ids ?? []), [wishQ.data]);
@@ -192,7 +234,7 @@ export function App() {
               <span className="font-display ht-brand-name">Fresh<span className="ht-brand-kart">Kart</span></span>
               <span className="block ht-brand-tag">Groceries in 30 minutes</span>
             </button>
-            <button aria-label={`Deliver to ${city || "set your location"}`} onClick={() => go({ kind: "account" })} className="ht-loc-btn max-sm:hidden">
+            <button aria-label={`Deliver to ${city || "set your location"}`} onClick={() => { setPanel(null); setAccountOpen(true); }} className="ht-loc-btn max-sm:hidden">
               <span aria-hidden>📍</span>
               <span className="text-left"><span className="ht-loc-main">{city || "Set your location"}</span><br /><span className="ht-loc-sub">Tap to choose where to deliver</span></span>
             </button>
@@ -201,11 +243,18 @@ export function App() {
               <input {...FIELDS.listProducts.search} aria-label="Search products" value={search} onChange={(e) => { setSearch(e.target.value); if (view.kind !== "home") go({ kind: "home" }); }} placeholder="Search for atta, milk, vegetables, snacks…" />
             </div>
             <nav className="flex items-center gap-1 ml-auto" aria-label="Main">
-              <HeaderBtn label="Wishlist" icon="❤️" badge={wishIds.size} onClick={() => go({ kind: "wishlist" })} active={view.kind === "wishlist"} />
-              <HeaderBtn label="Orders" icon="📦" onClick={() => go({ kind: "orders" })} active={view.kind === "orders"} />
-              <HeaderBtn label="Admin" icon="⚙️" onClick={() => go({ kind: "admin" })} active={view.kind === "admin"} />
-              <HeaderBtn label={session ? (session.name.split(" ")[0] ?? "Account") : "Login"} icon="👤" onClick={() => go({ kind: "account" })} active={view.kind === "account"} />
-              <button aria-label="Open cart" onClick={() => go({ kind: "cart" })} className="ht-cart-btn">
+              <HeaderBtn label="Wishlist" icon="❤️" badge={wishIds.size} onClick={() => togglePanel("wishlist")} active={panel === "wishlist"} />
+              <HeaderBtn label="Orders" icon="📦" onClick={() => togglePanel("orders")} active={panel === "orders"} />
+              <HeaderBtn label="Admin" icon="⚙️" onClick={() => togglePanel("admin")} active={panel === "admin"} />
+              {session ? (
+                <button aria-label="Your account" onClick={toggleAccount} className="ht-user-chip max-sm:hidden">
+                  <span className="ht-user-avatar" aria-hidden>{(session.name.trim()[0] ?? "G").toUpperCase()}</span>
+                  <span>{session.name.split(" ")[0] ?? "Account"}</span>
+                </button>
+              ) : (
+                <HeaderBtn label="Login" icon="👤" onClick={toggleAccount} active={accountOpen} />
+              )}
+              <button aria-label="Open cart" aria-expanded={panel === "cart"} onClick={() => togglePanel("cart")} className="ht-cart-btn">
                 🛒 Cart{cartCount > 0 && <span className="ht-cart-count">{cartCount}</span>}
               </button>
             </nav>
@@ -224,92 +273,160 @@ export function App() {
             loading={productsQ.isPending} error={productsQ.isError}
             category={category} setCategory={setCategory} sort={sort} setSort={setSort}
             vegOnly={vegOnly} setVegOnly={setVegOnly} search={search} city={city} signedIn={!!session}
-            onSetLocation={() => go({ kind: "account" })}
+            onSetLocation={toggleAccount}
             cartQty={cartQty} wishIds={wishIds}
             onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
             onWish={(id) => toggleWish.mutate(id)}
-            onOpen={(id) => go({ kind: "detail", id })}
+            onOpen={openProduct}
+            onNotify={(p) => setToast(`We'll let you know when ${p.name} is back in stock`)}
           />
         )}
         {view.kind === "detail" && (
           <DetailView id={view.id} city={city} signedIn={!!session} cartQty={cartQty} wishIds={wishIds}
             onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
             onWish={(id) => toggleWish.mutate(id)}
-            onOpen={(id) => go({ kind: "detail", id })}
-            onBack={() => go({ kind: "home" })} onCart={() => go({ kind: "cart" })}
-            onSetLocation={() => go({ kind: "account" })} />
+            onOpen={openProduct}
+            onNotify={(p) => setToast(`We'll let you know when ${p.name} is back in stock`)}
+            onBack={() => go({ kind: "home" })} onCart={() => togglePanel("cart")}
+            onSetLocation={toggleAccount} />
         )}
-        {view.kind === "cart" && (
-          <CartView lines={cartQ.data?.lines ?? []} subtotal={cartQ.data?.subtotal ?? 0} mrpTotal={cartQ.data?.mrpTotal ?? 0}
-            onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
-            onShop={() => go({ kind: "home" })} onCheckout={() => go({ kind: "checkout" })} imgFor={imgFor} />
-        )}
-        {view.kind === "checkout" && (
-          <CheckoutView userKey={legacyUserKey} session={session} subtotal={cartQ.data?.subtotal ?? 0}
-            onDone={(orderId, total, paymentLabel) => go({ kind: "success", orderId, total, paymentLabel })}
-            onBack={() => go({ kind: "cart" })} />
-        )}
-        {view.kind === "success" && (
-          <div className="py-16 text-center max-w-md mx-auto">
-            <div className="text-6xl" aria-hidden>🎉</div>
-            <h1 className="font-display text-3xl font-extrabold mt-4">Order placed successfully</h1>
-            <p className="text-[var(--dim)] mt-2">Order <strong className="text-[var(--text)]">#{view.orderId}</strong> · Total <strong className="text-[var(--text)]">{inr(view.total)}</strong></p>
-            <p className="text-[var(--dim)] mt-1 text-sm">{view.paymentLabel}</p>
-            <p className="text-[var(--dim)] mt-1 text-sm">Your groceries will arrive in your selected slot. You can follow the delivery status on the Orders page.</p>
-            <div className="flex gap-3 justify-center mt-6">
-              <button onClick={() => go({ kind: "orders" })} className="btn-primary rounded-full font-bold px-6 py-3">Track Order</button>
-              <button onClick={() => go({ kind: "home" })} className="rounded-full border border-[var(--border)] font-bold px-6 py-3">Continue Shopping</button>
-            </div>
-          </div>
-        )}
-        {view.kind === "wishlist" && (
-          <section className="py-6">
-            <h1 className="font-display text-2xl font-extrabold">My Wishlist</h1>
-            {(wishQ.data?.products ?? []).length === 0 ? (
-              <EmptyState icon="🤍" title="Your wishlist is empty" sub="Tap the heart on any product and it will be saved here for later." action="Browse Products" onAction={() => go({ kind: "home" })} />
-            ) : (
-              <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 mt-5">
-                {(wishQ.data?.products ?? []).map((p) => (
-                  <ProductCard key={p.id} p={p} qty={cartQty.get(p.id) ?? 0} wished={wishIds.has(p.id)}
-                    onQty={(q) => setQty.mutate({ productId: p.id, qty: q })} onWish={() => toggleWish.mutate(p.id)} onOpen={() => go({ kind: "detail", id: p.id })} />
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-        {view.kind === "orders" && (
-          <section className="py-6">
-            <h1 className="font-display text-2xl font-extrabold">My Orders</h1>
-            {(ordersQ.data?.orders ?? []).length === 0 ? (
-              <EmptyState icon="🧺" title="No orders yet" sub="Place your first order and fresh groceries will be on their way." action="Start Shopping" onAction={() => go({ kind: "home" })} />
-            ) : (
-              <div className="space-y-4 mt-5">{(ordersQ.data?.orders ?? []).map((o) => <OrderCard key={o.id} o={o} />)}</div>
-            )}
-          </section>
-        )}
-        {view.kind === "account" && <AccountView session={session} guestKey={guestKey} applySession={applySession} setToast={setToast} onOrders={() => go({ kind: "orders" })} />}
-        {view.kind === "admin" && <AdminView setToast={setToast} onOpen={(id) => go({ kind: "detail", id })} />}
       </main>
 
       <Footer categories={productsQ.data?.categories ?? ["All"]} onCategory={(c) => { setCategory(c); go({ kind: "home" }); }} setToast={setToast} />
 
+      {/* ── Drawers + modals (same pattern as the approved static site) ── */}
+      {panel === "cart" && (
+        <Drawer title="My Cart" sub={cartCount > 0 ? `${cartCount} item${cartCount > 1 ? "s" : ""} · ${inr(cartQ.data?.subtotal ?? 0)}` : "Fresh picks, ready to check out"} onClose={() => setPanel(null)}
+          foot={cartCount > 0 ? <button onClick={openCheckout} className="btn-primary w-full rounded-full font-extrabold py-4">Proceed to Checkout → {inr((cartQ.data?.subtotal ?? 0) + ((cartQ.data?.subtotal ?? 0) >= 499 ? 0 : 40))}</button> : undefined}>
+          <CartView lines={cartQ.data?.lines ?? []} subtotal={cartQ.data?.subtotal ?? 0} mrpTotal={cartQ.data?.mrpTotal ?? 0}
+            onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
+            onShop={() => go({ kind: "home" })} imgFor={imgFor} />
+        </Drawer>
+      )}
+      {panel === "wishlist" && (
+        <Drawer title="My Wishlist" sub={`${(wishQ.data?.products ?? []).length} saved item${(wishQ.data?.products ?? []).length === 1 ? "" : "s"}`} onClose={() => setPanel(null)}>
+          {(wishQ.data?.products ?? []).length === 0 ? (
+            <EmptyState icon="🤍" title="Your wishlist is empty" sub="Tap the heart on any product and it will be saved here for later." action="Browse Products" onAction={() => go({ kind: "home" })} />
+          ) : (
+            <div>
+              {(wishQ.data?.products ?? []).map((p) => {
+                const qty = cartQty.get(p.id) ?? 0;
+                const effStock = p.localQty ?? p.stock;
+                return (
+                  <div key={p.id} className="ht-cart-item">
+                    <button onClick={() => openProduct(p.id)} aria-label={`View details of ${p.name}`} className="shrink-0">
+                      <img src={imgFor(p.imageSlug)} alt={p.name} />
+                    </button>
+                    <div className="ht-ci-main">
+                      <button onClick={() => openProduct(p.id)} className="ht-ci-name text-left hover:text-[var(--accent)]">{p.name}</button>
+                      <div className="ht-ci-unit">{p.unit}</div>
+                      <div className="ht-ci-row">
+                        <span className="ht-ci-price">{inr(p.price)}</span>
+                        {effStock === 0 ? (
+                          <span className="text-xs font-bold text-[var(--danger)]">Out of stock</span>
+                        ) : qty === 0 ? (
+                          <button aria-label={`Add ${p.name} to cart`} onClick={() => setQty.mutate({ productId: p.id, qty: 1 })} className="ht-add-btn">ADD</button>
+                        ) : (
+                          <span className="ht-stepper">
+                            <button aria-label={`Decrease quantity of ${p.name}`} onClick={() => setQty.mutate({ productId: p.id, qty: qty - 1 })}>−</button>
+                            <b className="qty" aria-label={`Quantity ${qty}`}>{qty}</b>
+                            <button aria-label={`Increase quantity of ${p.name}`} onClick={() => setQty.mutate({ productId: p.id, qty: Math.min(qty + 1, effStock) })}>+</button>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Drawer>
+      )}
+      {panel === "orders" && (
+        <Drawer title="My Orders" sub={`${(ordersQ.data?.orders ?? []).length} order${(ordersQ.data?.orders ?? []).length === 1 ? "" : "s"}`} onClose={() => setPanel(null)}>
+          {(ordersQ.data?.orders ?? []).length === 0 ? (
+            <EmptyState icon="🧺" title="No orders yet" sub="Place your first order and fresh groceries will be on their way." action="Start Shopping" onAction={() => go({ kind: "home" })} />
+          ) : (
+            <div className="space-y-3">{(ordersQ.data?.orders ?? []).map((o) => <OrderCard key={o.id} o={o} />)}</div>
+          )}
+        </Drawer>
+      )}
+      {panel === "admin" && (
+        <Drawer title="Admin Panel" sub="The store control room — products, orders and inventory" wide onClose={() => setPanel(null)}>
+          <AdminView setToast={setToast} onOpen={openProduct} />
+        </Drawer>
+      )}
+      {accountOpen && (
+        <Modal onClose={() => setAccountOpen(false)}>
+          <AccountView session={session} guestKey={guestKey} applySession={applySession} setToast={setToast} onOrders={() => { setAccountOpen(false); setPanel("orders"); }} />
+        </Modal>
+      )}
+      {checkoutOpen && (
+        <Modal wide onClose={closeCheckout}>
+          {success ? (
+            <div className="py-8 text-center max-w-md mx-auto">
+              <div className="text-6xl" aria-hidden>🎉</div>
+              <h1 className="font-display text-3xl font-extrabold mt-4">Order placed successfully</h1>
+              <p className="text-[var(--dim)] mt-2">Order <strong className="text-[var(--text)]">#{success.orderId}</strong> · Total <strong className="text-[var(--text)]">{inr(success.total)}</strong></p>
+              <p className="text-[var(--dim)] mt-1 text-sm">{success.paymentLabel}</p>
+              <p className="text-[var(--dim)] mt-1 text-sm">Your groceries will arrive in your selected slot. You can follow the delivery status on the Orders page.</p>
+              <div className="flex gap-3 justify-center mt-6">
+                <button onClick={() => { closeCheckout(); setPanel("orders"); }} className="btn-primary rounded-full font-bold px-6 py-3">Track Order</button>
+                <button onClick={() => { closeCheckout(); go({ kind: "home" }); }} className="rounded-full border border-[var(--border)] font-bold px-6 py-3">Continue Shopping</button>
+              </div>
+            </div>
+          ) : (
+            <CheckoutView userKey={legacyUserKey} session={session} subtotal={cartQ.data?.subtotal ?? 0}
+              onDone={(orderId, total, paymentLabel) => setSuccess({ orderId, total, paymentLabel })}
+              onBack={() => { setCheckoutOpen(false); setPanel("cart"); }} />
+          )}
+        </Modal>
+      )}
+
       {/* Mobile cart bar + bottom nav */}
-      {cartCount > 0 && view.kind !== "cart" && view.kind !== "checkout" && (
-        <button aria-label="View cart and checkout" onClick={() => go({ kind: "cart" })} className="anim-bar-up btn-primary fixed bottom-16 lg:hidden left-4 right-4 z-40 rounded-2xl font-bold py-3.5 px-5 flex justify-between shadow-xl">
+      {cartCount > 0 && panel !== "cart" && !checkoutOpen && (
+        <button aria-label="View cart and checkout" onClick={() => togglePanel("cart")} className="anim-bar-up btn-primary fixed bottom-16 lg:hidden left-4 right-4 z-40 rounded-2xl font-bold py-3.5 px-5 flex justify-between shadow-xl">
           <span>{cartCount} item{cartCount > 1 ? "s" : ""} · {inr(cartQ.data?.subtotal ?? 0)}</span><span>View Cart →</span>
         </button>
       )}
       <nav className="fixed bottom-0 inset-x-0 z-40 bg-[var(--surface)] border-t border-[var(--border)] pb-safe lg:hidden" aria-label="Bottom">
         <div className="grid grid-cols-5">
-          <BottomBtn label="Home" icon="🏠" active={view.kind === "home"} onClick={() => go({ kind: "home" })} />
-          <BottomBtn label="Wishlist" icon="❤️" active={view.kind === "wishlist"} onClick={() => go({ kind: "wishlist" })} />
-          <BottomBtn label="Cart" icon="🛒" active={view.kind === "cart"} onClick={() => go({ kind: "cart" })} />
-          <BottomBtn label="Orders" icon="📦" active={view.kind === "orders"} onClick={() => go({ kind: "orders" })} />
-          <BottomBtn label="Account" icon="👤" active={view.kind === "account"} onClick={() => go({ kind: "account" })} />
+          <BottomBtn label="Home" icon="🏠" active={view.kind === "home" && !panel && !accountOpen} onClick={() => go({ kind: "home" })} />
+          <BottomBtn label="Wishlist" icon="❤️" active={panel === "wishlist"} onClick={() => togglePanel("wishlist")} />
+          <BottomBtn label="Cart" icon="🛒" active={panel === "cart"} onClick={() => togglePanel("cart")} />
+          <BottomBtn label="Orders" icon="📦" active={panel === "orders"} onClick={() => togglePanel("orders")} />
+          <BottomBtn label="Account" icon="👤" active={accountOpen} onClick={toggleAccount} />
         </div>
       </nav>
 
-      {toast && <div role="status" className="anim-slide-up fixed bottom-32 lg:bottom-8 left-1/2 -translate-x-1/2 z-50 border-[1.5px] border-[var(--lime)] bg-[var(--text)] text-[var(--bg)] font-semibold text-sm px-5 py-3 rounded-full shadow-2xl max-w-[90vw] text-center">{toast}</div>}
+      {toast && <div role="status" className="anim-slide-up fixed bottom-32 lg:bottom-8 left-1/2 -translate-x-1/2 z-[110] border-[1.5px] border-[var(--lime)] bg-[var(--text)] text-[var(--bg)] font-semibold text-sm px-5 py-3 rounded-full shadow-2xl max-w-[90vw] text-center">{toast}</div>}
+    </div>
+  );
+}
+
+/* ── Drawer + modal shells (same pattern as the approved static site) ── */
+function Drawer({ title, sub, wide, foot, onClose, children }: { title: string; sub?: string; wide?: boolean; foot?: ReactNode; onClose: () => void; children: ReactNode }) {
+  return (
+    <>
+      <div className="ht-scrim" onClick={onClose} aria-hidden="true" />
+      <aside className={`ht-drawer${wide ? " ht-drawer-wide" : ""}`} role="dialog" aria-label={title}>
+        <div className="ht-drawer-head">
+          <div><h3>{title}</h3>{sub ? <p>{sub}</p> : null}</div>
+          <button className="ht-icon-btn" onClick={onClose} aria-label={`Close ${title}`}>✕</button>
+        </div>
+        <div className="ht-drawer-body">{children}</div>
+        {foot ? <div className="ht-drawer-foot">{foot}</div> : null}
+      </aside>
+    </>
+  );
+}
+function Modal({ wide, onClose, children }: { wide?: boolean; onClose: () => void; children: ReactNode }) {
+  return (
+    <div className="ht-modal-scrim" onClick={onClose}>
+      <div className={`ht-modal${wide ? " ht-modal-wide" : ""}`} role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <button className="ht-icon-btn ht-modal-close" onClick={onClose} aria-label="Close">✕</button>
+        {children}
+      </div>
     </div>
   );
 }
@@ -327,11 +444,11 @@ function BottomBtn({ label, icon, onClick, active }: { label: string; icon: stri
 }
 function EmptyState({ icon, title, sub, action, onAction }: { icon: string; title: string; sub: string; action: string; onAction: () => void }) {
   return (
-    <div className="text-center py-14">
-      <div className="text-5xl" aria-hidden>{icon}</div>
-      <h2 className="font-display text-xl font-bold mt-3">{title}</h2>
-      <p className="text-[var(--dim)] text-sm mt-1 max-w-sm mx-auto">{sub}</p>
-      <button onClick={onAction} className="btn-primary mt-5 rounded-full font-bold px-6 py-3">{action}</button>
+    <div className="ht-empty-state">
+      <div className="text-4xl" aria-hidden>{icon}</div>
+      <b>{title}</b>
+      <p className="text-sm mt-1">{sub}</p>
+      <button onClick={onAction} className="btn-primary mt-4 rounded-full font-bold px-6 py-3">{action}</button>
     </div>
   );
 }
@@ -344,9 +461,11 @@ function HomeView(props: {
   vegOnly: boolean; setVegOnly: (v: boolean) => void; search: string;
   city: string; signedIn: boolean; onSetLocation: () => void;
   cartQty: Map<number, number>; wishIds: Set<number>;
-  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void;
+  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void; onNotify: (p: Product) => void;
 }) {
   const featured = props.products.filter((p) => p.featured);
+  // Hero stat is the live catalogue size: unique products, not duplicated rows.
+  const uniqueCount = new Set(props.products.map((p) => p.name)).size;
   const scrollToShop = () => { document.getElementById("ht-shop")?.scrollIntoView({ behavior: "smooth", block: "start" }); };
   const justArrived = featured[0];
   return (
@@ -367,7 +486,7 @@ function HomeView(props: {
             <div><span>Rated by you</span><b>4.8 / 5 ★</b></div>
           </div>
           <div className="ht-hero-stats">
-            <div><b>{props.products.length}</b><span>Fresh picks daily</span></div>
+            <div><b>{uniqueCount}</b><span>Fresh picks daily</span></div>
             <div><b>{CITIES.length} cities</b><span>Live stock, per city</span></div>
             <div><b>₹499+</b><span>Free delivery</span></div>
           </div>
@@ -411,9 +530,10 @@ function HomeView(props: {
       <div className="ht-controls" id="ht-shop">
         <div className="ht-chips" role="tablist" aria-label="Categories">
           {props.categories.map((c) => (
-            <button key={c} role="tab" aria-selected={props.category === c} aria-label={`Category ${c}`} onClick={() => props.setCategory(c)}
+            <button key={c} role="tab" aria-selected={props.category === c} aria-label={`Category ${c}`}
+              onClick={() => props.setCategory(props.category === c && c !== "All" ? "All" : c)}
               className={`ht-chip ${props.category === c ? "active" : ""}`}>
-              {CATEGORY_ICONS[c] ?? "🛍️"} {c}
+              {c}
             </button>
           ))}
         </div>
@@ -427,8 +547,8 @@ function HomeView(props: {
               <option value="popular">Popular</option>
               <option value="priceLow">Price: Low to High</option>
               <option value="priceHigh">Price: High to Low</option>
-              <option value="rating">Top Rated</option>
-              <option value="discount">Biggest Discount</option>
+              <option value="discount">Discount</option>
+              <option value="rating">Rating</option>
             </select>
           </label>
           <span className="text-sm text-[var(--dim)] ml-auto font-bold" role="status">{props.products.length} products</span>
@@ -444,11 +564,9 @@ function HomeView(props: {
       {props.category === "All" && !props.search && featured.length > 0 && (
         <section className="ht-block" aria-label="Today's best deals">
           <div className="ht-section-head"><span className="ht-sec-index">01</span><div><h2 className="font-display">Today's Best Deals</h2><p>Biggest savings, refreshed daily — hand-picked this morning</p></div></div>
-          <div className="flex gap-3 sm:gap-4 overflow-x-auto no-scrollbar py-4 -mx-4 px-4 snap-x">
+          <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4">
             {featured.map((p) => (
-              <div key={p.id} className="w-[240px] sm:w-[270px] shrink-0 snap-start">
-                <ProductCard p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} />
-              </div>
+              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} onNotify={() => props.onNotify(p)} />
             ))}
           </div>
         </section>
@@ -459,7 +577,7 @@ function HomeView(props: {
           <div className="ht-section-head"><span className="ht-sec-index">02</span><div><h2 className="font-display">{props.category === "All" ? "All Products" : props.category}</h2><p>{props.category === "All" ? "Showing stock for your delivery location only" : `${props.products.length} products in ${props.category}`}</p></div></div>
           <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4">
             {props.products.map((p) => (
-              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} />
+              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} onNotify={() => props.onNotify(p)} />
             ))}
           </div>
         </section>
@@ -470,31 +588,52 @@ function HomeView(props: {
 /* ── Footer: forest, giant outline word ───── */
 function Footer(props: { categories: string[]; onCategory: (c: string) => void; setToast: (t: string) => void }) {
   const year = new Date().getFullYear();
-  const shop = ["All", ...props.categories.filter((c) => c !== "All")];
-  const support = ["Track your order", "Delivery info", "Refund policy", "Help centre"];
-  const company = ["About FreshKart", "Careers", "Sell on FreshKart", "Press"];
+  // Shop list mirrors the static site: the category list without "All".
+  const shop = props.categories.filter((c) => c !== "All");
+  const support: Array<[string, string]> = [
+    ["Track your order", "Track your order from the Orders section — live status appears as soon as your order is packed."],
+    ["Returns & refunds", "Damaged or not fresh? Raise it from Orders within 24 hours and the amount is refunded to the original payment method."],
+    ["Delivery charges", "Delivery is free on orders above ₹499. Below that, a flat ₹40 delivery fee applies."],
+    ["Payment options", "We accept UPI, credit and debit cards, and cash on delivery. All online payments are processed over an encrypted connection."],
+  ];
+  const company: Array<[string, string]> = [
+    ["About FreshKart", "FreshKart is an online grocery store delivering fresh produce, dairy, staples and snacks within the city you order from."],
+    ["Contact us", "For support, use the Help links on this page — order issues are answered fastest from the Orders section of your account."],
+    ["Privacy policy", "Your account details are used only to deliver your orders and are never sold to third parties."],
+    ["Terms of use", "Prices include all taxes. Product images are for representation; actual packs may vary by brand batch."],
+  ];
   return (
     <footer className="ht-footer">
       <div className="max-w-6xl mx-auto px-4 sm:px-6">
         <span className="ht-footer-word" aria-hidden>FreshKart</span>
         <div className="ht-footer-grid">
           <div>
-            <b>Shop</b>
-            {shop.map((c) => (
-              <button key={c} onClick={() => props.onCategory(c)}>{c}</button>
-            ))}
+            <span className="font-display ht-brand-name">Fresh<span className="ht-brand-kart">Kart</span></span>
+            <p style={{ marginTop: 12 }}>Fresh groceries delivered in as little as 30 minutes. Sourced every morning, quality-checked at packing, and priced honestly.</p>
           </div>
           <div>
-            <b>Help</b>
-            {support.map((c) => (
-              <button key={c} onClick={() => props.setToast(`${c} — coming soon`)}>{c}</button>
-            ))}
+            <h3>Shop</h3>
+            <ul>
+              {shop.map((c) => (
+                <li key={c}><button onClick={() => props.onCategory(c)}>{c}</button></li>
+              ))}
+            </ul>
           </div>
           <div>
-            <b>Company</b>
-            {company.map((c) => (
-              <button key={c} onClick={() => props.setToast(`${c} — coming soon`)}>{c}</button>
-            ))}
+            <h3>Help</h3>
+            <ul>
+              {support.map(([label, text]) => (
+                <li key={label}><button onClick={() => props.setToast(text)}>{label}</button></li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <h3>Company</h3>
+            <ul>
+              {company.map(([label, text]) => (
+                <li key={label}><button onClick={() => props.setToast(text)}>{label}</button></li>
+              ))}
+            </ul>
           </div>
         </div>
         <div className="ht-footer-bar">
@@ -506,8 +645,8 @@ function Footer(props: { categories: string[]; onCategory: (c: string) => void; 
   );
 }
 
-/* ── Product card: harvest ticket ───────────── */
-export function ProductCard({ p, qty, wished, onQty, onWish, onOpen }: { p: Product; qty: number; wished: boolean; onQty: (q: number) => void; onWish: () => void; onOpen: () => void }) {
+/* ── Product card: harvest ticket (same structure as the static site) ─── */
+export function ProductCard({ p, qty, wished, onQty, onWish, onOpen, onNotify }: { p: Product; qty: number; wished: boolean; onQty: (q: number) => void; onWish: () => void; onOpen: () => void; onNotify: () => void }) {
   const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
   const effStock = p.localQty ?? p.stock;
   const meta = availMeta(p.availability);
@@ -517,40 +656,38 @@ export function ProductCard({ p, qty, wished, onQty, onWish, onOpen }: { p: Prod
         <button aria-label={`View details of ${p.name}`} onClick={onOpen} className="block w-full h-full">
           <img src={imgFor(p.imageSlug)} alt={p.name} loading="lazy" className="w-full h-full object-cover" />
         </button>
-        {off > 0 && <span className="ht-off-badge">{off}% OFF</span>}
+        {off >= 10 && <span className="ht-off-badge">{off}% OFF</span>}
         <button aria-label={wished ? `Remove ${p.name} from wishlist` : `Add ${p.name} to wishlist`} onClick={onWish} className="ht-wish-btn">{wished ? "❤️" : "🤍"}</button>
       </div>
       <div className="ht-card-body">
-        <p className="text-[11px] font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.brand}</p>
+        <p className="ht-card-cat">{p.category}</p>
         <button onClick={onOpen} className="text-left font-bold text-[15px] leading-snug mt-0.5 hover:text-[var(--accent)]" aria-label={`${p.name} details`}>{p.name}</button>
-        <p className="text-xs text-[var(--dim)] mt-0.5">{p.unit}{effStock > 0 && effStock < 10 ? ` · Only ${effStock} left` : ""}</p>
-        <p className="text-[11px] text-[var(--dim)] mt-1 flex items-center gap-1">
-          <span className="text-amber-500" aria-hidden>★</span>
-          <span>{p.rating.toFixed(1)} rating</span>
+        <p className="text-xs text-[var(--dim)] mt-0.5">
+          {p.unit}
+          {p.isVeg && <span className="font-bold text-[var(--green)]"> · Veg</span>}
+          {effStock > 0 && effStock < 10 ? ` · Only ${effStock} left` : ""}
+        </p>
+        <p className="ht-card-rating">
+          <span className="ht-stars" aria-hidden>★★★★★</span>
+          <span>{p.rating.toFixed(1)}</span>
         </p>
         <p className="flex items-center gap-1.5 text-[11px] font-bold mt-1.5">
           <span className="status-dot" style={{ background: meta.color }} aria-hidden />
           <span style={{ color: meta.color }}>{meta.label}</span>
           {p.localStoreName && <span className="text-[var(--dim)] font-semibold truncate">· at {p.localStoreName}</span>}
         </p>
-        <div className="mt-auto pt-2 flex items-end justify-between gap-2">
+        <div className="ht-card-foot">
           <div><span className="font-extrabold text-lg">{inr(p.price)}</span>{p.mrp > p.price && <span className="text-[var(--dim)] line-through text-xs ml-1.5">{inr(p.mrp)}</span>}</div>
-        </div>
-        <div className="ht-receipt-div" aria-hidden />
-        <div className="pt-1">
           {effStock === 0 ? (
-            <div className="w-full rounded-full border border-[var(--line)] bg-[var(--surface2)] text-center font-bold text-sm py-2 text-[var(--dim)]">Out of Stock</div>
+            <button aria-label={`Notify me when ${p.name} is back in stock`} onClick={onNotify} className="ht-notify-btn">Notify me</button>
           ) : qty === 0 ? (
-            <button aria-label={`Add ${p.name} to cart`} onClick={() => onQty(1)} className="ht-btn ht-btn-primary w-full py-2 text-sm">ADD +</button>
+            <button aria-label={`Add ${p.name} to cart`} onClick={() => onQty(1)} className="ht-add-btn">ADD</button>
           ) : (
-            <div className="flex items-center justify-between gap-2">
-              <button aria-label={`Add more ${p.name} to cart`} onClick={() => onQty(Math.min(qty + 1, effStock))} className="ht-btn ht-btn-primary flex-1 py-2 text-sm">ADD ({qty}) →</button>
-              <span className="ht-stepper">
-                <button aria-label={`Decrease quantity of ${p.name}`} onClick={() => onQty(qty - 1)}>−</button>
-                <b aria-label={`Quantity ${qty}`}>{qty}</b>
-                <button aria-label={`Increase quantity of ${p.name}`} onClick={() => onQty(Math.min(qty + 1, effStock))}>+</button>
-              </span>
-            </div>
+            <span className="ht-stepper">
+              <button aria-label={`Decrease quantity of ${p.name}`} onClick={() => onQty(qty - 1)}>−</button>
+              <b className="qty" aria-label={`Quantity ${qty}`}>{qty}</b>
+              <button aria-label={`Increase quantity of ${p.name}`} onClick={() => onQty(Math.min(qty + 1, effStock))}>+</button>
+            </span>
           )}
         </div>
       </div>
@@ -559,9 +696,9 @@ export function ProductCard({ p, qty, wished, onQty, onWish, onOpen }: { p: Prod
 }
 
 /* ── Detail ───────────────────────────────── */
-function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpen, onBack, onCart, onSetLocation }: {
+function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpen, onNotify, onBack, onCart, onSetLocation }: {
   id: number; city: string; signedIn: boolean; cartQty: Map<number, number>; wishIds: Set<number>;
-  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void;
+  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void; onNotify: (p: Product) => void;
   onBack: () => void; onCart: () => void; onSetLocation: () => void;
 }) {
   const q = useQuery({ queryKey: ["product", id, city], queryFn: () => api.getProduct({ id, city }) });
@@ -579,12 +716,12 @@ function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpe
       <div className="grid md:grid-cols-2 gap-6 mt-2">
         <div className="relative rounded-3xl overflow-hidden border border-[var(--border)]">
           <img src={imgFor(p.imageSlug)} alt={p.name} className="w-full aspect-[4/3] object-cover" />
-          {off > 0 && <span className="absolute top-3 left-3 bg-[var(--accent2)] text-white text-sm font-extrabold px-3 py-1.5 rounded-full">{off}% OFF</span>}
+          {off >= 10 && <span className="absolute top-3 left-3 bg-[var(--accent2)] text-white text-sm font-extrabold px-3 py-1.5 rounded-full">{off}% OFF</span>}
         </div>
         <div>
           <p className="text-xs font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.category} · {p.brand}</p>
           <h1 className="font-display text-3xl font-extrabold mt-1">{p.name}</h1>
-          <p className="mt-2"><span className="bg-[var(--surface2)] font-bold text-sm px-2.5 py-1 rounded-full">⭐ {p.rating.toFixed(1)} rating</span> <span className="text-[var(--dim)] text-sm ml-2">{p.unit}</span></p>
+          <p className="mt-2"><span className="bg-[var(--surface2)] font-bold text-sm px-2.5 py-1 rounded-full"><span className="ht-stars" aria-hidden>★★★★★</span> {p.rating.toFixed(1)}</span> <span className="text-[var(--dim)] text-sm ml-2">{p.unit}</span></p>
           <p className="text-[var(--dim)] leading-relaxed mt-3">{p.description}</p>
           <div className="flex items-end gap-3 mt-5">
             <span className="font-display text-4xl font-extrabold">{inr(p.price)}</span>
@@ -642,7 +779,7 @@ function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpe
           <h2 className="font-display text-xl font-extrabold">You may also like</h2>
           <div className="product-grid grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mt-4">
             {(q.data?.related ?? []).map((r) => (
-              <ProductCard key={r.id} p={r} qty={cartQty.get(r.id) ?? 0} wished={wishIds.has(r.id)} onQty={(nq) => onQty(r.id, nq)} onWish={() => onWish(r.id)} onOpen={() => onOpen(r.id)} />
+              <ProductCard key={r.id} p={r} qty={cartQty.get(r.id) ?? 0} wished={wishIds.has(r.id)} onQty={(nq) => onQty(r.id, nq)} onWish={() => onWish(r.id)} onOpen={() => onOpen(r.id)} onNotify={() => onNotify(r)} />
             ))}
           </div>
         </section>
@@ -651,50 +788,49 @@ function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpe
   );
 }
 
-/* ── Cart ─────────────────────────────────── */
-function CartView({ lines, subtotal, mrpTotal, onQty, onShop, onCheckout }: {
+/* ── Cart (renders inside the cart drawer) ─────────────── */
+function CartView({ lines, subtotal, mrpTotal, onQty, onShop }: {
   lines: ApiResponse<typeof api, "getCart">["lines"]; subtotal: number; mrpTotal: number;
-  onQty: (id: number, q: number) => void; onShop: () => void; onCheckout: () => void;
+  onQty: (id: number, q: number) => void; onShop: () => void;
   imgFor: (s: string) => string;
 }) {
   if (lines.length === 0) return <EmptyState icon="🛒" title="Your cart is empty" sub="Add something fresh — vegetables, fruit, milk, snacks and more." action="Start Shopping" onAction={onShop} />;
   const delivery = subtotal >= 499 ? 0 : 40;
+  const pct = Math.min(100, Math.round((subtotal / 499) * 100));
   return (
-    <section className="py-6 grid lg:grid-cols-[1fr_360px] gap-6 items-start">
+    <div>
       <div>
-        <h1 className="font-display text-2xl font-extrabold">My Cart ({lines.length} item{lines.length > 1 ? "s" : ""})</h1>
-        <div className="space-y-3 mt-4">
-          {lines.map((l) => (
-            <div key={l.productId} className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-3 flex gap-3 items-center">
-              <img src={imgFor(l.imageSlug)} alt={l.name} className="w-20 h-20 rounded-xl object-cover shrink-0" />
-              <div className="flex-1 min-w-0">
-                <p className="font-bold truncate">{l.name}</p>
-                <p className="text-xs text-[var(--dim)]">{l.unit}</p>
-                <p className="font-extrabold mt-1">{inr(l.price * l.qty)} <span className="text-[var(--dim)] line-through text-xs font-normal">{inr(l.mrp * l.qty)}</span></p>
-              </div>
-              <div className="flex items-center gap-1 bg-[var(--surface2)] rounded-full px-1 py-1 shrink-0">
-                <button aria-label={`Decrease quantity of ${l.name}`} onClick={() => onQty(l.productId, l.qty - 1)} className="w-9 h-9 font-extrabold text-lg">−</button>
-                <span className="font-extrabold min-w-[1.25rem] text-center">{l.qty}</span>
-                <button aria-label={`Increase quantity of ${l.name}`} onClick={() => onQty(l.productId, Math.min(l.qty + 1, l.stock))} className="w-9 h-9 font-extrabold text-lg">+</button>
+        {lines.map((l) => (
+          <div key={l.productId} className="ht-cart-item">
+            <img src={imgFor(l.imageSlug)} alt={l.name} />
+            <div className="ht-ci-main">
+              <p className="ht-ci-name">{l.name}</p>
+              <p className="ht-ci-unit">{l.unit}</p>
+              <div className="ht-ci-row">
+                <span className="ht-ci-price">{inr(l.price * l.qty)} <span className="text-[var(--dim)] line-through text-xs font-normal">{inr(l.mrp * l.qty)}</span></span>
+                <span className="ht-stepper">
+                  <button aria-label={`Decrease quantity of ${l.name}`} onClick={() => onQty(l.productId, l.qty - 1)}>−</button>
+                  <b className="qty" aria-label={`Quantity ${l.qty}`}>{l.qty}</b>
+                  <button aria-label={`Increase quantity of ${l.name}`} onClick={() => onQty(l.productId, Math.min(l.qty + 1, l.stock))}>+</button>
+                </span>
               </div>
             </div>
-          ))}
-        </div>
-        <button onClick={onShop} className="mt-4 font-bold text-[var(--accent)] min-h-[2.75rem]">+ Add more items</button>
+          </div>
+        ))}
       </div>
-      <aside className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 lg:sticky lg:top-32">
-        <h2 className="font-display font-extrabold text-lg">Bill Details</h2>
-        <dl className="space-y-2 mt-3 text-sm">
-          <div className="flex justify-between"><dt className="text-[var(--dim)]">MRP Total</dt><dd className="line-through">{inr(mrpTotal)}</dd></div>
-          <div className="flex justify-between"><dt className="text-[var(--dim)]">Item Total</dt><dd className="font-bold">{inr(subtotal)}</dd></div>
-          <div className="flex justify-between"><dt className="text-[var(--dim)]">Delivery</dt><dd className="font-bold">{delivery === 0 ? <span className="text-[var(--accent)]">FREE</span> : inr(delivery)}</dd></div>
-          {delivery > 0 && <p className="text-xs text-[var(--accent2)] font-semibold">Add {inr(499 - subtotal)} more to get FREE delivery.</p>}
-          <div className="border-t border-[var(--border)] pt-3 flex justify-between text-base"><dt className="font-extrabold">Total to Pay</dt><dd className="font-extrabold">{inr(subtotal + delivery)}</dd></div>
-          <p className="text-[var(--accent)] font-bold text-sm">You save {inr(mrpTotal - subtotal)} on this order</p>
-        </dl>
-        <button onClick={onCheckout} className="btn-primary w-full mt-5 rounded-full font-extrabold py-4">Checkout → {inr(subtotal + delivery)}</button>
-      </aside>
-    </section>
+      <button onClick={onShop} className="mt-3 font-bold text-[var(--accent)] min-h-[2.75rem]">+ Add more items</button>
+      <div className="ht-free-bar mt-4">
+        <p>{delivery === 0 ? "You have unlocked FREE delivery on this order." : `Add ${inr(499 - subtotal)} more for FREE delivery.`}</p>
+        <div className="bar"><div className="fill" style={{ width: `${pct}%` }} /></div>
+      </div>
+      <div className="ht-bill">
+        <div className="row"><span>MRP Total</span><span className="line-through">{inr(mrpTotal)}</span></div>
+        <div className="row"><span>Item Total</span><span className="font-bold">{inr(subtotal)}</span></div>
+        <div className="row"><span>Delivery</span><span className="font-bold">{delivery === 0 ? <span className="free">FREE</span> : inr(delivery)}</span></div>
+        <div className="row total"><span>Total to Pay</span><span>{inr(subtotal + delivery)}</span></div>
+        <p className="text-[var(--accent)] font-bold text-sm">You save {inr(mrpTotal - subtotal)} on this order</p>
+      </div>
+    </div>
   );
 }
 
@@ -1087,9 +1223,8 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
 
   if (!adminToken) {
     return (
-      <section className="py-6 max-w-md mx-auto">
-        <h1 className="font-display text-2xl font-extrabold">Admin Sign In</h1>
-        <p className="text-[var(--dim)] text-sm mt-1">Only the store owner can open the admin panel.</p>
+      <div>
+        <p className="text-[var(--dim)] text-sm">Only the store owner can open the admin panel.</p>
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-3">
           <div><label htmlFor="ad-login-email" className="font-bold text-sm">Owner Email</label>
             <input id="ad-login-email" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} placeholder="owner@example.com" type="email" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
@@ -1098,7 +1233,7 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
           {adminErr && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{adminErr}</p>}
           <button onClick={() => { setAdminErr(""); loginM.mutate(); }} disabled={loginM.isPending} className="btn-primary w-full rounded-full font-extrabold py-3 disabled:opacity-50" aria-label="Sign in as owner">{loginM.isPending ? "Signing in…" : "Sign In →"}</button>
         </div>
-      </section>
+      </div>
     );
   }
 
@@ -1114,12 +1249,11 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
   const stockRows = (stockQ.data?.rows ?? []).filter((r) => activeStore && r.storeId === activeStore.id);
 
   return (
-    <section className="py-6">
-      <h1 className="font-display text-2xl font-extrabold">Admin Panel</h1>
-      <p className="text-[var(--dim)] text-sm mt-1">The store control room — products, orders, payments and inventory across every city are managed here. Per-city stock details are visible only in this panel; customers only ever see availability for their own city.</p>
+    <div>
+      <p className="text-[var(--dim)] text-sm">The store control room — products, orders, payments and inventory across every city are managed here. Per-city stock details are visible only in this panel; customers only ever see availability for their own city.</p>
       <button onClick={adminSignOut} className="rounded-full border border-[var(--border)] font-bold px-4 py-2 text-sm mt-3" aria-label="Sign out of admin">Sign Out</button>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5">
+      <div className="grid grid-cols-2 gap-3 mt-5">
         <StatCard label="Total Products" value={String(s?.productCount ?? "…")} icon="📦" />
         <StatCard label="Total Orders" value={String(s?.orderCount ?? "…")} icon="🧾" />
         <StatCard label="Revenue" value={s ? inr(s.revenue) : "…"} icon="💰" />
@@ -1132,7 +1266,7 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
         </div>
       )}
 
-      <div className="grid lg:grid-cols-[380px_1fr] gap-6 mt-6 items-start">
+      <div className="space-y-6 mt-6">
         <form className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 space-y-3" onSubmit={(e) => { e.preventDefault(); submitForm(); }}>
           <h2 className="font-display font-extrabold">{form.id ? `Edit — ${form.name}` : "Add a New Product"}</h2>
           <img src={imgFor(form.imageSlug)} alt="Selected product photo preview" className="w-full aspect-[16/9] object-cover rounded-2xl" />
@@ -1261,7 +1395,7 @@ function AdminView({ setToast, onOpen }: { setToast: (s: string) => void; onOpen
           </div>
         </div>
       )}
-    </section>
+    </div>
   );
 }
 function StatCard({ label, value, icon }: { label: string; value: string; icon: string }) {
