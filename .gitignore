@@ -12,3 +12,7 @@ audits/
 
 # Generated Vercel function bundle (rebuilt by bun run build:vercel).
 api/actions.js
+
+# Local env files and the local bun cache must never be committed.
+.env
+.bun-cache/
