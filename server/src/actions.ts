@@ -35,8 +35,8 @@ const productOut = z.object({
   // Availability at the store serving the signed-in customer's own city.
   // Null when the customer has not set a city yet.
   localQty: z.number().nullable(), localStoreName: z.string(),
-  // Hub store city serving this customer (e.g. "Mumbai") — shown on the
-  // card as "· in Mumbai", like the approved static site. Empty when no
+  // State store city serving this customer (e.g. "Ranchi") — shown on the
+  // card as "· in Ranchi", like the approved static site. Empty when no
   // location is set.
   localCity: z.string(),
 });
@@ -52,49 +52,46 @@ function toProduct(r: ProductRow, local?: { qty: number; storeName: string; stor
   };
 }
 
-// Pan-India delivery locations (2026-12-03): 24 states, each served by
-// its nearest hub store (Mumbai / Bengaluru / Delhi / Kolkata). The hub
-// "Delhi" is served by the "New Delhi" store. Pincode prefixes are the
-// first TWO digits; they only suggest a state (prefixes overlap, e.g. 40
-// is Maharashtra 40-44 and Goa 40), so the state the customer picks is
-// always authoritative. This is the server-side authority for the mapping
-// (the client keeps a copy for instant pincode suggestions while typing);
-// resolveLocation validates and resolves it.
-type HubCity = "Mumbai" | "Bengaluru" | "Delhi" | "Kolkata";
-const STATE_HUBS: Array<{ name: string; pinRanges: Array<[number, number]>; hub: HubCity }> = [
-  { name: "Maharashtra", pinRanges: [[40, 44]], hub: "Mumbai" },
-  { name: "Karnataka", pinRanges: [[56, 59]], hub: "Bengaluru" },
-  { name: "Delhi", pinRanges: [[11, 11]], hub: "Delhi" },
-  { name: "West Bengal", pinRanges: [[70, 74]], hub: "Kolkata" },
-  { name: "Tamil Nadu", pinRanges: [[60, 64]], hub: "Bengaluru" },
-  { name: "Telangana", pinRanges: [[50, 51]], hub: "Bengaluru" },
-  { name: "Gujarat", pinRanges: [[36, 39]], hub: "Mumbai" },
-  { name: "Rajasthan", pinRanges: [[30, 34]], hub: "Delhi" },
-  { name: "Uttar Pradesh", pinRanges: [[20, 28]], hub: "Delhi" },
-  { name: "Madhya Pradesh", pinRanges: [[45, 48]], hub: "Delhi" },
-  { name: "Punjab", pinRanges: [[14, 16]], hub: "Delhi" },
-  { name: "Haryana", pinRanges: [[12, 13]], hub: "Delhi" },
-  { name: "Kerala", pinRanges: [[67, 69]], hub: "Bengaluru" },
-  { name: "Andhra Pradesh", pinRanges: [[52, 53]], hub: "Bengaluru" },
-  { name: "Bihar", pinRanges: [[80, 85]], hub: "Kolkata" },
-  { name: "Odisha", pinRanges: [[75, 77]], hub: "Kolkata" },
-  { name: "Assam", pinRanges: [[78, 78]], hub: "Kolkata" },
-  { name: "Jharkhand", pinRanges: [[81, 83]], hub: "Kolkata" },
-  { name: "Chhattisgarh", pinRanges: [[49, 49]], hub: "Mumbai" },
-  { name: "Uttarakhand", pinRanges: [[24, 26]], hub: "Delhi" },
-  { name: "Himachal Pradesh", pinRanges: [[17, 17]], hub: "Delhi" },
-  { name: "Jammu & Kashmir", pinRanges: [[18, 19]], hub: "Delhi" },
-  { name: "Goa", pinRanges: [[40, 40]], hub: "Mumbai" },
-  { name: "Tripura", pinRanges: [[79, 79]], hub: "Kolkata" },
+// Pan-India delivery locations (2026-12-03): 24 states, each with its OWN
+// store and its OWN stock — no nearest-hub sharing, so an order placed in
+// Ranchi is fulfilled from the Ranchi store (10–15 minute delivery). The
+// store city is the city of that state's store: "New Delhi" is the store
+// city for the Delhi state (the state itself is called Delhi). Pincode
+// prefixes are the first TWO digits; they only suggest a state (prefixes
+// overlap, e.g. 40 is Maharashtra 40-44 and Goa 40), so the state the
+// customer picks is always authoritative. This is the server-side authority
+// for the mapping (the client keeps a copy for instant pincode suggestions
+// while typing); resolveLocation validates and resolves it.
+const STATE_STORES: Array<{ name: string; pinRanges: Array<[number, number]>; storeCity: string }> = [
+  { name: "Maharashtra", pinRanges: [[40, 44]], storeCity: "Mumbai" },
+  { name: "Karnataka", pinRanges: [[56, 59]], storeCity: "Bengaluru" },
+  { name: "Delhi", pinRanges: [[11, 11]], storeCity: "New Delhi" },
+  { name: "West Bengal", pinRanges: [[70, 74]], storeCity: "Kolkata" },
+  { name: "Tamil Nadu", pinRanges: [[60, 64]], storeCity: "Chennai" },
+  { name: "Telangana", pinRanges: [[50, 51]], storeCity: "Hyderabad" },
+  { name: "Gujarat", pinRanges: [[36, 39]], storeCity: "Ahmedabad" },
+  { name: "Rajasthan", pinRanges: [[30, 34]], storeCity: "Jaipur" },
+  { name: "Uttar Pradesh", pinRanges: [[20, 28]], storeCity: "Lucknow" },
+  { name: "Madhya Pradesh", pinRanges: [[45, 48]], storeCity: "Bhopal" },
+  { name: "Punjab", pinRanges: [[14, 16]], storeCity: "Ludhiana" },
+  { name: "Haryana", pinRanges: [[12, 13]], storeCity: "Gurugram" },
+  { name: "Kerala", pinRanges: [[67, 69]], storeCity: "Kochi" },
+  { name: "Andhra Pradesh", pinRanges: [[52, 53]], storeCity: "Visakhapatnam" },
+  { name: "Bihar", pinRanges: [[80, 85]], storeCity: "Patna" },
+  { name: "Odisha", pinRanges: [[75, 77]], storeCity: "Bhubaneswar" },
+  { name: "Assam", pinRanges: [[78, 78]], storeCity: "Guwahati" },
+  { name: "Jharkhand", pinRanges: [[81, 83]], storeCity: "Ranchi" },
+  { name: "Chhattisgarh", pinRanges: [[49, 49]], storeCity: "Raipur" },
+  { name: "Uttarakhand", pinRanges: [[24, 26]], storeCity: "Dehradun" },
+  { name: "Himachal Pradesh", pinRanges: [[17, 17]], storeCity: "Shimla" },
+  { name: "Jammu & Kashmir", pinRanges: [[18, 19]], storeCity: "Srinagar" },
+  { name: "Goa", pinRanges: [[40, 40]], storeCity: "Panaji" },
+  { name: "Tripura", pinRanges: [[79, 79]], storeCity: "Agartala" },
 ];
 function stateInfoByName(name: string) {
   const n = name.trim().toLowerCase();
   if (!n) return null;
-  return STATE_HUBS.find((s) => s.name.toLowerCase() === n) ?? null;
-}
-/** Store city name for a hub ("Delhi" hub → "New Delhi" store). */
-function storeCityForHub(hub: HubCity): string {
-  return hub === "Delhi" ? "New Delhi" : hub;
+  return STATE_STORES.find((s) => s.name.toLowerCase() === n) ?? null;
 }
 /** 3-digit PIN overrides for prefixes shared by two states (see the
  *  client copy in client/src/location.ts): 403 is Goa, not Maharashtra;
@@ -125,7 +122,7 @@ function suggestStateForPincode(pin: string): string | null {
   }
   const prefix = parseInt(digits.slice(0, 2), 10);
   if (Number.isNaN(prefix)) return null;
-  for (const s of STATE_HUBS) {
+  for (const s of STATE_STORES) {
     for (const [lo, hi] of s.pinRanges) {
       if (prefix >= lo && prefix <= hi) return s.name;
     }
@@ -134,7 +131,8 @@ function suggestStateForPincode(pin: string): string | null {
 }
 
 // Finds the store serving a city name (case-insensitive), or null.
-// "Delhi" is an alias for the "New Delhi" store (the hub is called Delhi).
+// "Delhi" is an alias for the "New Delhi" store (kept for profiles saved
+// before per-state stores, when the Delhi state resolved to "Delhi").
 function storeForCity<T extends { city: string }>(stores: T[], city: string): T | null {
   const c = city.trim().toLowerCase();
   if (!c) return null;
@@ -149,13 +147,38 @@ async function localStockMap(ctx: Ctx, storeId: number): Promise<Map<number, num
   return new Map(rows.map((r) => [r.productId, r.qty]));
 }
 
-// The store's own fulfilment locations. Coordinates are approximate area
-// centroids kept for the future availability tracker (not live tracking yet).
+// The store's own fulfilment locations — one store per state (24).
+// Coordinates are approximate city centroids kept for the future
+// availability tracker (not live tracking yet). The first 4 stores are
+// the original hub stores, unchanged: they are now the Maharashtra,
+// Karnataka, Delhi and West Bengal state stores. Punjab's store is in
+// Ludhiana (Chandigarh is the shared capital of Punjab and Haryana, so a
+// single city there would be ambiguous between the two states).
 const STORES: Array<{ name: string; area: string; city: string; address: string; lat: number; lng: number }> = [
   { name: "FreshKart Mega Store", area: "Andheri West", city: "Mumbai", address: "Linking Road, Andheri West, Mumbai 400053", lat: 19.1364, lng: 72.8296 },
   { name: "FreshKart City Center", area: "Koramangala", city: "Bengaluru", address: "80 Feet Road, Koramangala, Bengaluru 560034", lat: 12.9352, lng: 77.6245 },
   { name: "FreshKart Green Park", area: "Green Park", city: "New Delhi", address: "Green Park Main Market, New Delhi 110016", lat: 28.5679, lng: 77.2095 },
   { name: "FreshKart Lake Town", area: "Salt Lake", city: "Kolkata", address: "Sector V, Salt Lake, Kolkata 700091", lat: 22.58, lng: 88.42 },
+  { name: "FreshKart Chennai", area: "T. Nagar", city: "Chennai", address: "Usman Road, T. Nagar, Chennai 600017", lat: 13.0827, lng: 80.2707 },
+  { name: "FreshKart Hyderabad", area: "Banjara Hills", city: "Hyderabad", address: "Road No. 12, Banjara Hills, Hyderabad 500034", lat: 17.385, lng: 78.4867 },
+  { name: "FreshKart Ahmedabad", area: "Satellite", city: "Ahmedabad", address: "Satellite Road, Ahmedabad 380015", lat: 23.0225, lng: 72.5714 },
+  { name: "FreshKart Jaipur", area: "Malviya Nagar", city: "Jaipur", address: "Malviya Nagar, Jaipur 302017", lat: 26.9124, lng: 75.7873 },
+  { name: "FreshKart Lucknow", area: "Gomti Nagar", city: "Lucknow", address: "Gomti Nagar, Lucknow 226010", lat: 26.8467, lng: 80.9462 },
+  { name: "FreshKart Bhopal", area: "Arera Colony", city: "Bhopal", address: "Arera Colony, Bhopal 462016", lat: 23.2599, lng: 77.4126 },
+  { name: "FreshKart Ludhiana", area: "Civil Lines", city: "Ludhiana", address: "Civil Lines, Ludhiana 141001", lat: 30.901, lng: 75.8573 },
+  { name: "FreshKart Gurugram", area: "Sector 56", city: "Gurugram", address: "Sector 56, Gurugram 122011", lat: 28.4595, lng: 77.0266 },
+  { name: "FreshKart Kochi", area: "Kadavanthra", city: "Kochi", address: "Kadavanthra, Kochi 682020", lat: 9.9312, lng: 76.2673 },
+  { name: "FreshKart Visakhapatnam", area: "Dwaraka Nagar", city: "Visakhapatnam", address: "Dwaraka Nagar, Visakhapatnam 530016", lat: 17.6868, lng: 83.2185 },
+  { name: "FreshKart Patna", area: "Boring Road", city: "Patna", address: "Boring Road, Patna 800001", lat: 25.5941, lng: 85.1376 },
+  { name: "FreshKart Bhubaneswar", area: "Patia", city: "Bhubaneswar", address: "Patia, Bhubaneswar 751024", lat: 20.2961, lng: 85.8245 },
+  { name: "FreshKart Guwahati", area: "Christian Basti", city: "Guwahati", address: "Christian Basti, Guwahati 781005", lat: 26.1445, lng: 91.7362 },
+  { name: "FreshKart Ranchi", area: "Harmu Road", city: "Ranchi", address: "Harmu Road, Ranchi 834001", lat: 23.3441, lng: 85.3094 },
+  { name: "FreshKart Raipur", area: "Shankar Nagar", city: "Raipur", address: "Shankar Nagar, Raipur 492007", lat: 21.2514, lng: 81.6296 },
+  { name: "FreshKart Dehradun", area: "Rajpur Road", city: "Dehradun", address: "Rajpur Road, Dehradun 248001", lat: 30.3165, lng: 78.0322 },
+  { name: "FreshKart Shimla", area: "Mall Road", city: "Shimla", address: "Mall Road, Shimla 171001", lat: 31.1048, lng: 77.1734 },
+  { name: "FreshKart Srinagar", area: "Lal Chowk", city: "Srinagar", address: "Lal Chowk, Srinagar 190001", lat: 34.0837, lng: 74.7973 },
+  { name: "FreshKart Panaji", area: "Miramar", city: "Panaji", address: "Miramar, Panaji 403001", lat: 15.4909, lng: 73.8278 },
+  { name: "FreshKart Agartala", area: "Kunjaban", city: "Agartala", address: "Kunjaban, Agartala 799006", lat: 23.8315, lng: 91.2868 },
 ];
 
 // Deterministically split a product's total stock across stores (sum stays
@@ -176,20 +199,27 @@ function distributeStock(productId: number, total: number, storeCount: number): 
   return qtys;
 }
 
+// Makes sure every store in STORES exists in the database. The live
+// database was seeded when there were only 4 stores, so a plain
+// "insert when empty" would never add the other 20. Instead, insert any
+// store whose NAME is missing (idempotent, never deletes or renames an
+// existing store — a store the owner renamed in the admin panel keeps
+// its name and is not duplicated).
 async function ensureStores(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   let stores = await db.select().from(schema.stores).orderBy(asc(schema.stores.id));
-  if (stores.length === 0) {
-    await db.insert(schema.stores).values(STORES);
+  const have = new Set(stores.map((s) => s.name));
+  const missing = STORES.filter((s) => !have.has(s.name));
+  if (missing.length > 0) {
+    await db.insert(schema.stores).values(missing);
     stores = await db.select().from(schema.stores).orderBy(asc(schema.stores.id));
   }
   return stores;
 }
 
 // (Re)build the per-store stock rows for one product from its total stock.
-async function syncStoreStock(ctx: Ctx, productId: number, total: number) {
+async function syncStoreStockForStores(ctx: Ctx, productId: number, total: number, stores: Array<typeof schema.stores.$inferSelect>) {
   const db = ctx.db<typeof schema>();
-  const stores = await ensureStores(ctx);
   await db.delete(schema.storeStock).where(eq(schema.storeStock.productId, productId));
   const qtys = distributeStock(productId, total, stores.length);
   for (let i = 0; i < stores.length; i++) {
@@ -199,13 +229,36 @@ async function syncStoreStock(ctx: Ctx, productId: number, total: number) {
   }
 }
 
-// Seeds per-store stock rows for every product that has none yet.
+// (Re)build the per-store stock rows for one product from its total stock.
+async function syncStoreStock(ctx: Ctx, productId: number, total: number) {
+  const stores = await ensureStores(ctx);
+  await syncStoreStockForStores(ctx, productId, total, stores);
+}
+
+// Ensures every product has one stock row per store, with the per-product
+// qty totals preserved. A product is rebuilt (via syncStoreStock) only
+// when it is missing rows for some store or its rows no longer sum to the
+// product total — e.g. the first run after new state stores were added,
+// when each product only has rows for the old 4 stores. A repeat run is a
+// no-op: rows already complete and summing to the total are left alone,
+// so order fulfilment decrements are never undone.
 async function ensureStoreStock(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
-  const existing = await db.select({ id: schema.storeStock.id }).from(schema.storeStock).limit(1);
-  if (existing.length > 0) return;
+  const stores = await ensureStores(ctx);
   const prods = await db.select().from(schema.products);
-  for (const prod of prods) await syncStoreStock(ctx, prod.id, prod.stock);
+  if (prods.length === 0) return;
+  const rows = await db.select().from(schema.storeStock);
+  const byProduct = new Map<number, { count: number; sum: number }>();
+  for (const r of rows) {
+    const e = byProduct.get(r.productId) ?? { count: 0, sum: 0 };
+    e.count++; e.sum += r.qty;
+    byProduct.set(r.productId, e);
+  }
+  for (const prod of prods) {
+    const e = byProduct.get(prod.id);
+    if (e && e.count === stores.length && e.sum === prod.stock) continue;
+    await syncStoreStockForStores(ctx, prod.id, prod.stock, stores);
+  }
 }
 
 
@@ -410,15 +463,15 @@ export const Actions = {
   }),
 
   resolveLocation: defineAction({
-    description: "Resolves a delivery location: a state name (authoritative) plus a 6-digit pincode. Returns the nearest hub city and its store, or a suggested state when only a pincode is given. The pincode prefix only suggests a state — the state the customer picks always wins.",
+    description: "Resolves a delivery location: a state name (authoritative) plus a 6-digit pincode. Returns the state's own store city and its store, or a suggested state when only a pincode is given. The pincode prefix only suggests a state — the state the customer picks always wins.",
     request: z.object({ state: z.string().trim().max(60).default(""), pincode: z.string().trim().max(6).default("") }),
     response: z.object({
       ok: z.boolean(), message: z.string(),
-      state: z.string(), pincode: z.string(), hub: z.string(), storeCity: z.string(), storeName: z.string(),
+      state: z.string(), pincode: z.string(), storeCity: z.string(), storeName: z.string(),
       suggestedState: z.string(),
     }),
     async handler(ctx, args) {
-      const fail = (message: string) => ({ ok: false, message, state: "", pincode: "", hub: "", storeCity: "", storeName: "", suggestedState: "" });
+      const fail = (message: string) => ({ ok: false, message, state: "", pincode: "", storeCity: "", storeName: "", suggestedState: "" });
       const pin = args.pincode.trim();
       if (pin && !/^\d{6}$/.test(pin)) return fail("Please enter a valid 6-digit PIN code.");
       // Pincode only: suggest a state (the customer can override it).
@@ -428,15 +481,15 @@ export const Actions = {
         if (!suggested) return fail("We do not deliver to this PIN code yet.");
         const info = stateInfoByName(suggested)!;
         const stores = await ensureStores(ctx);
-        const store = storeForCity(stores, storeCityForHub(info.hub));
-        return { ok: true, message: "", state: suggested, pincode: pin, hub: info.hub, storeCity: storeCityForHub(info.hub), storeName: store?.name ?? "", suggestedState: suggested };
+        const store = storeForCity(stores, info.storeCity);
+        return { ok: true, message: "", state: suggested, pincode: pin, storeCity: info.storeCity, storeName: store?.name ?? "", suggestedState: suggested };
       }
       const info = stateInfoByName(args.state);
       if (!info) return fail("Please choose a state from the list.");
       if (!pin) return fail("Please enter your 6-digit PIN code.");
       const stores = await ensureStores(ctx);
-      const store = storeForCity(stores, storeCityForHub(info.hub));
-      return { ok: true, message: "", state: info.name, pincode: pin, hub: info.hub, storeCity: storeCityForHub(info.hub), storeName: store?.name ?? "", suggestedState: suggestStateForPincode(pin) ?? "" };
+      const store = storeForCity(stores, info.storeCity);
+      return { ok: true, message: "", state: info.name, pincode: pin, storeCity: info.storeCity, storeName: store?.name ?? "", suggestedState: suggestStateForPincode(pin) ?? "" };
     },
   }),
 
@@ -618,7 +671,7 @@ export const Actions = {
   }),
 
   updateProfile: defineAction({
-    description: "Updates a customer's saved phone, delivery address and location. A state + pincode sets the delivery location: the hub store city is derived server-side from the state and stored as the city, so stock always resolves from the state the customer picked.",
+    description: "Updates a customer's saved phone, delivery address and location. A state + pincode sets the delivery location: the state store city is derived server-side from the state and stored as the city, so stock always resolves from the state the customer picked.",
     request: z.object({ sessionToken: z.string().max(200), phone: z.string().trim().max(15), address: z.string().trim().max(300), city: z.string().trim().max(60).default(""), state: z.string().trim().max(60).default(""), pincode: z.string().trim().max(6).default("") }),
     response: z.object({ ok: z.boolean(), message: z.string(), city: z.string(), state: z.string(), pincode: z.string() }),
     async handler(ctx, args) {
@@ -632,7 +685,7 @@ export const Actions = {
         if (!info) return { ok: false, message: "Please choose a state from the list.", city: "", state: "", pincode: "" };
         if (!/^\d{6}$/.test(pincode)) return { ok: false, message: "Please enter a valid 6-digit PIN code.", city: "", state: "", pincode: "" };
         state = info.name;
-        city = storeCityForHub(info.hub);
+        city = info.storeCity;
       } else if (pincode && !/^\d{6}$/.test(pincode)) {
         return { ok: false, message: "Please enter a valid 6-digit PIN code.", city: "", state: "", pincode: "" };
       }

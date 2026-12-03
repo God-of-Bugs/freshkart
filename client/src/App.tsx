@@ -5,7 +5,7 @@ import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import {
   STATES, loadLocation, saveLocation, makeLocation, suggestStateForPincode,
-  isValidPincode, storeCityForHub, type Location as DeliveryLocation,
+  isValidPincode, type Location as DeliveryLocation,
 } from "./location";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -112,8 +112,8 @@ export function App() {
   const [vegOnly, setVegOnly] = useState(false);
   const [toast, setToast] = useState("");
   // Delivery location (Pan India, 24 states). Saved in localStorage for
-  // guests and on the profile for signed-in customers; the hub store city
-  // is what the server resolves stock from.
+  // guests and on the profile for signed-in customers; the state store
+  // city is what the server resolves stock from.
   const [location, setLocation] = useState<DeliveryLocation | null>(() => loadLocation());
   const [locationOpen, setLocationOpen] = useState(false);
   // Quick View drawer: the product detail opens as an overlay over the
@@ -164,7 +164,7 @@ export function App() {
               if (me.city) {
                 const loc = me.state && me.pincode
                   ? makeLocation(me.state, me.pincode)
-                  : { state: "", pincode: "", hub: (me.city === "New Delhi" ? "Delhi" : me.city) as DeliveryLocation["hub"], storeCity: me.city };
+                  : { state: "", pincode: "", storeCity: me.city };
                 if (loc) { saveLocation(loc); setLocation(loc); setLocationOpen(false); }
               }
               return;
@@ -222,7 +222,7 @@ export function App() {
     setCheckoutOpen(true);
   };
   const closeCheckout = () => { setCheckoutOpen(false); setSuccess(null); };
-  // The delivery location decides which hub store's stock the customer
+  // The delivery location decides which state store's stock the customer
   // sees. A saved location wins; a signed-in profile city is the fallback
   // (restored into `location` by the bootstrap above).
   const city = location?.storeCity ?? session?.city ?? "";
@@ -301,16 +301,16 @@ export function App() {
   };
 
   // Confirm a delivery location (state + pincode) from the location modal.
-  // The server resolves the hub authoritatively; the location is saved for
-  // the session (localStorage) and, when signed in, on the profile too.
-  // Returns an error message, or null on success.
+  // The server resolves the state store authoritatively; the location is
+  // saved for the session (localStorage) and, when signed in, on the
+  // profile too. Returns an error message, or null on success.
   const confirmLocation = async (state: string, pincode: string): Promise<string | null> => {
     if (!state) return "Please choose your state.";
     if (!isValidPincode(pincode)) return "Please enter a valid 6-digit PIN code.";
     try {
       const r = await api.resolveLocation({ state, pincode });
       if (!r.ok) return r.message || "Could not set this location.";
-      const loc: DeliveryLocation = { state: r.state, pincode: r.pincode, hub: r.hub as DeliveryLocation["hub"], storeCity: r.storeCity };
+      const loc: DeliveryLocation = { state: r.state, pincode: r.pincode, storeCity: r.storeCity };
       saveLocation(loc);
       setLocation(loc);
       setLocationOpen(false);
@@ -339,7 +339,7 @@ export function App() {
         <div className="ht-strip-track">
           {[0, 1].map((n) => (
             <span key={n}>
-              {["Free delivery over ₹499", "Harvested at 5 AM today", "At your door in 30 minutes", "Not fresh? Instant refund"].map((t) => (
+              {["Free delivery over ₹499", "Harvested at 5 AM today", "At your door in 10–15 minutes", "Not fresh? Instant refund"].map((t) => (
                 <span key={t}>{t} <i>✦</i></span>
               ))}
             </span>
@@ -352,7 +352,7 @@ export function App() {
           <div className="ht-header-in">
             <button aria-label="FreshKart home" onClick={() => go({ kind: "home" })} className="text-left shrink-0">
               <span className="font-display ht-brand-name">Fresh<span className="ht-brand-kart">Kart</span></span>
-              <span className="block ht-brand-tag">Groceries in 30 minutes</span>
+              <span className="block ht-brand-tag">Groceries in 10–15 minutes</span>
             </button>
             <button aria-label={location ? `Deliver to ${location.state}, ${location.pincode}` : "Set your delivery location"} onClick={() => setLocationOpen(true)} className="ht-loc-btn max-sm:hidden">
               <span aria-hidden>📍</span>
@@ -505,7 +505,7 @@ export function App() {
               <h1 className="font-display text-3xl font-extrabold mt-4">Order placed successfully</h1>
               <p className="text-[var(--dim)] mt-2">Order <strong className="text-[var(--text)]">#{success.orderId}</strong> · Total <strong className="text-[var(--text)]">{inr(success.total)}</strong></p>
               <p className="text-[var(--dim)] mt-1 text-sm">{success.paymentLabel}</p>
-              <p className="text-[var(--dim)] mt-1 text-sm">Your groceries will arrive in your selected slot. You can follow the delivery status on the Orders page.</p>
+              <p className="text-[var(--dim)] mt-1 text-sm">Your groceries will arrive in 10–15 minutes. You can follow the delivery status on the Orders page.</p>
               <div className="flex gap-3 justify-center mt-6">
                 <button onClick={() => { closeCheckout(); setPanel("orders"); }} className="btn-primary rounded-full font-bold px-6 py-3">Track Order</button>
                 <button onClick={() => { closeCheckout(); go({ kind: "home" }); }} className="rounded-full border border-[var(--border)] font-bold px-6 py-3">Continue Shopping</button>
@@ -658,15 +658,15 @@ function HomeView(props: {
       <section className="ht-hero" aria-label="Fresh groceries" ref={heroRef}>
         <div className="ht-hero-text">
           <span className="ht-hero-badge">Live now · Morning harvest is in</span>
-          <h1 className="ht-h1 font-display">Morning-<span className="ht-outline">fresh,</span><br />market-honest,<br /><em>home in 30 min.</em></h1>
-          <p className="ht-hero-copy">FreshKart is not a warehouse dump — your vegetables, dairy and staples are picked fresh every morning from your nearest store, quality-checked by hand, and rushed to your door in as little as 30 minutes.</p>
+          <h1 className="ht-h1 font-display">Morning-<span className="ht-outline">fresh,</span><br />market-honest,<br /><em>home in 10–15 min.</em></h1>
+          <p className="ht-hero-copy">FreshKart is not a warehouse dump — your vegetables, dairy and staples are picked fresh every morning from your nearest store, quality-checked by hand, and rushed to your door in 10–15 minutes.</p>
           <div className="ht-hero-cta">
             <button className="ht-btn ht-btn-primary" onClick={scrollToShop}>Shop today's harvest →</button>
             <button className="ht-btn ht-btn-ghost" onClick={props.onSetLocation}>Change delivery location</button>
           </div>
           <div className="ht-harvest-note" aria-label="Today at FreshKart">
             <div><span>Harvested</span><b>5:00 AM</b></div>
-            <div><span>Avg. delivery</span><b>30 min</b></div>
+            <div><span>Avg. delivery</span><b>10–15 min</b></div>
             <div><span>Rated by you</span><b>4.8 / 5 ★</b></div>
           </div>
           <div className="ht-hero-stats">
@@ -682,7 +682,7 @@ function HomeView(props: {
             <span className="ht-spin-core">🌿</span>
           </div>
           <div className="ht-float-card ht-fc1"><span>Just arrived</span><b>{justArrived ? `${justArrived.name} · ${inr(justArrived.price)}` : "Desi Tomatoes · ₹32"}</b></div>
-          <div className="ht-float-card ht-fc2"><span>Delivery promise</span><b>Packed fresh · at your door in ~30 min</b></div>
+          <div className="ht-float-card ht-fc2"><span>Delivery promise</span><b>Packed fresh · at your door in 10–15 min</b></div>
         </div>
       </section>
 
@@ -812,7 +812,7 @@ function Footer(props: { categories: string[]; onCategory: (c: string) => void; 
         <div className="ht-footer-grid">
           <div>
             <span className="font-display ht-brand-name">Fresh<span className="ht-brand-kart">Kart</span></span>
-            <p style={{ marginTop: 12 }}>Fresh groceries delivered in as little as 30 minutes. Sourced every morning, quality-checked at packing, and priced honestly.</p>
+            <p style={{ marginTop: 12 }}>Fresh groceries delivered in 10–15 minutes. Sourced every morning, quality-checked at packing, and priced honestly.</p>
           </div>
           <div>
             <h3>Shop</h3>
@@ -993,7 +993,7 @@ function ProductDetailBody(props: {
         </div>
         {!props.compact && (
           <div className="ht-trust mt-7">
-            <div className="ht-trust-item" data-no="01"><span className="ht-trust-ic" aria-hidden>🚀</span><div><b>30 min</b><span>Fast delivery</span></div></div>
+            <div className="ht-trust-item" data-no="01"><span className="ht-trust-ic" aria-hidden>🚀</span><div><b>10–15 min</b><span>Fast delivery</span></div></div>
             <div className="ht-trust-item" data-no="02"><span className="ht-trust-ic" aria-hidden>🌿</span><div><b>Fresh</b><span>Quality checked</span></div></div>
             <div className="ht-trust-item" data-no="03"><span className="ht-trust-ic" aria-hidden>↩️</span><div><b>Easy Returns</b><span>Instant refund</span></div></div>
           </div>
@@ -1151,7 +1151,10 @@ function CheckoutView({ userKey, session, subtotal, onDone, onBack }: {
   const [name, setName] = useState(session?.name ?? "");
   const [phone, setPhone] = useState(session?.phone ?? "");
   const [address, setAddress] = useState(session?.address ?? "");
-  const [slot, setSlot] = useState("Today, 6–8 PM");
+  // Single delivery promise (2026-12-03): every order is fulfilled from
+  // the customer's own state store, so there is no slot picker — delivery
+  // in 10–15 minutes, always.
+  const slot = "Delivery in 10–15 minutes";
   const [pay, setPay] = useState<"COD" | "UPI" | "Card">("COD");
   const [step, setStep] = useState<"details" | "payment">("details");
   const [err, setErr] = useState("");
@@ -1223,11 +1226,10 @@ function CheckoutView({ userKey, session, subtotal, onDone, onBack }: {
               <textarea id="co-address" {...FIELDS.placeOrder.address} value={address} onChange={(e) => setAddress(e.target.value)} placeholder="House number, street, area, landmark, city, PIN code" rows={3} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
             </div>
             <fieldset>
-              <legend className="font-bold text-sm">Delivery Slot</legend>
-              <div className="grid grid-cols-2 gap-2 mt-2">
-                {["Today, 6–8 PM", "Today, 8–10 PM", "Tomorrow, 7–9 AM", "Tomorrow, 6–8 PM"].map((s) => (
-                  <button key={s} type="button" aria-pressed={slot === s} aria-label={`Slot ${s}`} onClick={() => setSlot(s)} className={`rounded-xl border px-3 py-3 text-sm font-bold ${slot === s ? "border-[var(--accent)] bg-[var(--surface2)] text-[var(--accent)]" : "border-[var(--border)]"}`}>{s}</button>
-                ))}
+              <legend className="font-bold text-sm">Delivery</legend>
+              <div className="rounded-xl border border-[var(--accent)] bg-[var(--surface2)] px-4 py-3 mt-2">
+                <p className="text-sm font-extrabold text-[var(--accent)]">⚡ Delivery in 10–15 minutes</p>
+                <p className="text-xs text-[var(--dim)] mt-1">Your order is packed at your own state store and rushed to your door within 15 minutes of placing it.</p>
               </div>
             </fieldset>
             <fieldset>
@@ -1321,7 +1323,7 @@ function LocationFields(props: {
       if (s && !props.state) props.onStateChange(s);
     } else setSuggested(null);
   };
-  const hub = props.state ? STATES.find((s) => s.name === props.state)?.hub : null;
+  const storeCity = props.state ? STATES.find((s) => s.name === props.state)?.storeCity : null;
   return (
     <div className="space-y-3">
       <div>
@@ -1332,7 +1334,7 @@ function LocationFields(props: {
           <option value="">Select your state…</option>
           {STATES.map((s) => <option key={s.name} value={s.name}>{s.name}</option>)}
         </select>
-        {hub && <p className="text-xs text-[var(--dim)] mt-1.5">Nearest FreshKart store: {storeCityForHub(hub)} — your stock and prices come from there.</p>}
+        {storeCity && <p className="text-xs text-[var(--dim)] mt-1.5">Your FreshKart store: {storeCity} — your stock and prices come from there.</p>}
       </div>
       <div>
         <label htmlFor={`${props.idPrefix}-pin`} className="font-bold text-sm">PIN Code</label>

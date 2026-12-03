@@ -1,57 +1,52 @@
 // FreshKart delivery locations — Pan India, 24 states.
 //
-// Each state maps to its nearest fulfilment hub city (one of the 4 hub
-// stores: Mumbai, Bengaluru, Delhi, Kolkata). The store shows that hub's
-// stock. The pincode prefix ranges are the first TWO digits of the 6-digit
-// PIN code; they only SUGGEST a state (prefixes overlap — e.g. 40 is both
-// Maharashtra 40-44 and Goa 40; 24-26 is both Uttar Pradesh 20-28 and
-// Uttarakhand 24-26; 81-83 is both Bihar 80-85 and Jharkhand 81-83), so
-// the state dropdown is always the authority and the user can override
-// the suggestion. The hub city name "Delhi" is the display name; the
-// store itself is "New Delhi" (see storeCityForHub).
-
-export type HubCity = "Mumbai" | "Bengaluru" | "Delhi" | "Kolkata";
+// Each state has its OWN store and its OWN stock (one store per state, no
+// nearest-hub sharing), so an order placed in Ranchi is fulfilled from
+// the Ranchi store and arrives in 10–15 minutes. The pincode prefix
+// ranges are the first TWO digits of the 6-digit PIN code; they only
+// SUGGEST a state (prefixes overlap — e.g. 40 is both Maharashtra 40-44
+// and Goa 40; 24-26 is both Uttar Pradesh 20-28 and Uttarakhand 24-26;
+// 81-83 is both Bihar 80-85 and Jharkhand 81-83), so the state dropdown
+// is always the authority and the user can override the suggestion.
+// The store city for the Delhi state is "New Delhi" (the state itself is
+// called Delhi). Punjab's store is in Ludhiana — Chandigarh is the shared
+// capital of Punjab and Haryana, so one city there would be ambiguous.
 
 export interface StateInfo {
   /** State / UT name, as shown in the dropdown. */
   name: string;
   /** Inclusive first-two-digit PIN ranges, e.g. [[40, 44]] or [[11, 11]]. */
   pinRanges: Array<[number, number]>;
-  /** Nearest fulfilment hub for this state. */
-  hub: HubCity;
+  /** City of this state's own FreshKart store. */
+  storeCity: string;
 }
 
 export const STATES: StateInfo[] = [
-  { name: "Maharashtra", pinRanges: [[40, 44]], hub: "Mumbai" },
-  { name: "Karnataka", pinRanges: [[56, 59]], hub: "Bengaluru" },
-  { name: "Delhi", pinRanges: [[11, 11]], hub: "Delhi" },
-  { name: "West Bengal", pinRanges: [[70, 74]], hub: "Kolkata" },
-  { name: "Tamil Nadu", pinRanges: [[60, 64]], hub: "Bengaluru" },
-  { name: "Telangana", pinRanges: [[50, 51]], hub: "Bengaluru" },
-  { name: "Gujarat", pinRanges: [[36, 39]], hub: "Mumbai" },
-  { name: "Rajasthan", pinRanges: [[30, 34]], hub: "Delhi" },
-  { name: "Uttar Pradesh", pinRanges: [[20, 28]], hub: "Delhi" },
-  { name: "Madhya Pradesh", pinRanges: [[45, 48]], hub: "Delhi" },
-  { name: "Punjab", pinRanges: [[14, 16]], hub: "Delhi" },
-  { name: "Haryana", pinRanges: [[12, 13]], hub: "Delhi" },
-  { name: "Kerala", pinRanges: [[67, 69]], hub: "Bengaluru" },
-  { name: "Andhra Pradesh", pinRanges: [[52, 53]], hub: "Bengaluru" },
-  { name: "Bihar", pinRanges: [[80, 85]], hub: "Kolkata" },
-  { name: "Odisha", pinRanges: [[75, 77]], hub: "Kolkata" },
-  { name: "Assam", pinRanges: [[78, 78]], hub: "Kolkata" },
-  { name: "Jharkhand", pinRanges: [[81, 83]], hub: "Kolkata" },
-  { name: "Chhattisgarh", pinRanges: [[49, 49]], hub: "Mumbai" },
-  { name: "Uttarakhand", pinRanges: [[24, 26]], hub: "Delhi" },
-  { name: "Himachal Pradesh", pinRanges: [[17, 17]], hub: "Delhi" },
-  { name: "Jammu & Kashmir", pinRanges: [[18, 19]], hub: "Delhi" },
-  { name: "Goa", pinRanges: [[40, 40]], hub: "Mumbai" },
-  { name: "Tripura", pinRanges: [[79, 79]], hub: "Kolkata" },
+  { name: "Maharashtra", pinRanges: [[40, 44]], storeCity: "Mumbai" },
+  { name: "Karnataka", pinRanges: [[56, 59]], storeCity: "Bengaluru" },
+  { name: "Delhi", pinRanges: [[11, 11]], storeCity: "New Delhi" },
+  { name: "West Bengal", pinRanges: [[70, 74]], storeCity: "Kolkata" },
+  { name: "Tamil Nadu", pinRanges: [[60, 64]], storeCity: "Chennai" },
+  { name: "Telangana", pinRanges: [[50, 51]], storeCity: "Hyderabad" },
+  { name: "Gujarat", pinRanges: [[36, 39]], storeCity: "Ahmedabad" },
+  { name: "Rajasthan", pinRanges: [[30, 34]], storeCity: "Jaipur" },
+  { name: "Uttar Pradesh", pinRanges: [[20, 28]], storeCity: "Lucknow" },
+  { name: "Madhya Pradesh", pinRanges: [[45, 48]], storeCity: "Bhopal" },
+  { name: "Punjab", pinRanges: [[14, 16]], storeCity: "Ludhiana" },
+  { name: "Haryana", pinRanges: [[12, 13]], storeCity: "Gurugram" },
+  { name: "Kerala", pinRanges: [[67, 69]], storeCity: "Kochi" },
+  { name: "Andhra Pradesh", pinRanges: [[52, 53]], storeCity: "Visakhapatnam" },
+  { name: "Bihar", pinRanges: [[80, 85]], storeCity: "Patna" },
+  { name: "Odisha", pinRanges: [[75, 77]], storeCity: "Bhubaneswar" },
+  { name: "Assam", pinRanges: [[78, 78]], storeCity: "Guwahati" },
+  { name: "Jharkhand", pinRanges: [[81, 83]], storeCity: "Ranchi" },
+  { name: "Chhattisgarh", pinRanges: [[49, 49]], storeCity: "Raipur" },
+  { name: "Uttarakhand", pinRanges: [[24, 26]], storeCity: "Dehradun" },
+  { name: "Himachal Pradesh", pinRanges: [[17, 17]], storeCity: "Shimla" },
+  { name: "Jammu & Kashmir", pinRanges: [[18, 19]], storeCity: "Srinagar" },
+  { name: "Goa", pinRanges: [[40, 40]], storeCity: "Panaji" },
+  { name: "Tripura", pinRanges: [[79, 79]], storeCity: "Agartala" },
 ];
-
-/** The store city name for a hub ("Delhi" hub is served by the New Delhi store). */
-export function storeCityForHub(hub: HubCity): string {
-  return hub === "Delhi" ? "New Delhi" : hub;
-}
 
 /** Look up a state by exact name (case-insensitive). */
 export function stateByName(name: string): StateInfo | null {
@@ -60,15 +55,9 @@ export function stateByName(name: string): StateInfo | null {
   return STATES.find((s) => s.name.toLowerCase() === n) ?? null;
 }
 
-/** Hub for a state name, or null when the state is unknown. */
-export function hubForState(stateName: string): HubCity | null {
-  return stateByName(stateName)?.hub ?? null;
-}
-
-/** Store city for a state name (hub resolved, Delhi → New Delhi). */
+/** Store city for a state name (its own state store, or null when unknown). */
 export function storeCityForState(stateName: string): string | null {
-  const hub = hubForState(stateName);
-  return hub ? storeCityForHub(hub) : null;
+  return stateByName(stateName)?.storeCity ?? null;
 }
 
 export function isValidPincode(pin: string): boolean {
@@ -118,11 +107,10 @@ export function suggestStateForPincode(pin: string): string | null {
 }
 
 /** A saved delivery location: state + pincode (what the user picked) and
- *  the resolved hub/store city (what the server uses for stock). */
+ *  the resolved state store city (what the server uses for stock). */
 export interface Location {
   state: string;
   pincode: string;
-  hub: HubCity;
   /** Store city name the server resolves stock for ("New Delhi" for Delhi). */
   storeCity: string;
 }
@@ -130,7 +118,7 @@ export interface Location {
 export function makeLocation(state: string, pincode: string): Location | null {
   const info = stateByName(state);
   if (!info || !isValidPincode(pincode)) return null;
-  return { state: info.name, pincode: pincode.trim(), hub: info.hub, storeCity: storeCityForHub(info.hub) };
+  return { state: info.name, pincode: pincode.trim(), storeCity: info.storeCity };
 }
 
 const LOCATION_KEY = "fk_location";

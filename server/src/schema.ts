@@ -26,8 +26,8 @@ export const users = sqliteTable("users", {
   address: text("address").notNull().default(""),
   city: text("city").notNull().default(""),
   // Pan-India delivery location (2026-12-03): the state the customer picked
-  // and their 6-digit pincode. `city` keeps the resolved hub store city
-  // (e.g. "New Delhi" for Delhi) that stock is resolved from.
+  // and their 6-digit pincode. `city` keeps the resolved state store city
+  // (e.g. "Ranchi" for Jharkhand) that stock is resolved from.
   state: text("state").notNull().default(""),
   pincode: text("pincode").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
@@ -57,7 +57,15 @@ export const orders = sqliteTable("orders", {
   paymentMethod: text("payment_method").notNull().default("COD"),
   paymentStatus: text("payment_status", { enum: ["Paid", "Pay on Delivery", "Pending", "Failed"] }).notNull().default("Pending"),
   paymentRef: text("payment_ref").notNull().default(""),
-  slot: text("slot").notNull().default("Today, 6–8 PM"),
+  // 10–15 minute delivery (2026-12-03): every order is fulfilled from the
+  // customer's own state store, so there is a single slot — delivery in
+  // 10–15 minutes. NOTE: this drizzle default only applies to rows
+  // inserted without a slot; placeOrder always passes the slot
+  // explicitly. The live table's column default is still the old
+  // "Today, 6–8 PM" (SQLite cannot ALTER a column default, and a table
+  // rebuild for a cosmetic default is not worth the risk) — it never
+  // fires in practice.
+  slot: text("slot").notNull().default("Delivery in 10–15 minutes"),
   total: integer("total").notNull(),
   status: text("status", { enum: ["Placed", "Packed", "Out for Delivery", "Delivered", "Cancelled"] }).notNull().default("Placed"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
