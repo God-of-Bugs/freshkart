@@ -25,6 +25,11 @@ export const users = sqliteTable("users", {
   phone: text("phone").notNull().default(""),
   address: text("address").notNull().default(""),
   city: text("city").notNull().default(""),
+  // Pan-India delivery location (2026-12-03): the state the customer picked
+  // and their 6-digit pincode. `city` keeps the resolved hub store city
+  // (e.g. "New Delhi" for Delhi) that stock is resolved from.
+  state: text("state").notNull().default(""),
+  pincode: text("pincode").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
 

@@ -35,23 +35,111 @@ const productOut = z.object({
   // Availability at the store serving the signed-in customer's own city.
   // Null when the customer has not set a city yet.
   localQty: z.number().nullable(), localStoreName: z.string(),
+  // Hub store city serving this customer (e.g. "Mumbai") — shown on the
+  // card as "· in Mumbai", like the approved static site. Empty when no
+  // location is set.
+  localCity: z.string(),
 });
 type ProductRow = typeof schema.products.$inferSelect;
-function toProduct(r: ProductRow, local?: { qty: number; storeName: string } | null) {
+function toProduct(r: ProductRow, local?: { qty: number; storeName: string; storeCity: string } | null) {
   return {
     id: r.id, name: r.name, brand: r.brand, description: r.description, category: r.category,
     price: r.price, mrp: r.mrp, unit: r.unit, stock: r.stock, rating: r.rating, imageSlug: r.imageSlug,
     isVeg: r.isVeg === 1, featured: r.featured === 1,
     availability: local ? storeAvailability(local.qty) : productAvailability(r.stock),
     localQty: local ? local.qty : null, localStoreName: local?.storeName ?? "",
+    localCity: local?.storeCity ?? "",
   };
 }
 
+// Pan-India delivery locations (2026-12-03): 24 states, each served by
+// its nearest hub store (Mumbai / Bengaluru / Delhi / Kolkata). The hub
+// "Delhi" is served by the "New Delhi" store. Pincode prefixes are the
+// first TWO digits; they only suggest a state (prefixes overlap, e.g. 40
+// is Maharashtra 40-44 and Goa 40), so the state the customer picks is
+// always authoritative. This is the server-side authority for the mapping
+// (the client keeps a copy for instant pincode suggestions while typing);
+// resolveLocation validates and resolves it.
+type HubCity = "Mumbai" | "Bengaluru" | "Delhi" | "Kolkata";
+const STATE_HUBS: Array<{ name: string; pinRanges: Array<[number, number]>; hub: HubCity }> = [
+  { name: "Maharashtra", pinRanges: [[40, 44]], hub: "Mumbai" },
+  { name: "Karnataka", pinRanges: [[56, 59]], hub: "Bengaluru" },
+  { name: "Delhi", pinRanges: [[11, 11]], hub: "Delhi" },
+  { name: "West Bengal", pinRanges: [[70, 74]], hub: "Kolkata" },
+  { name: "Tamil Nadu", pinRanges: [[60, 64]], hub: "Bengaluru" },
+  { name: "Telangana", pinRanges: [[50, 51]], hub: "Bengaluru" },
+  { name: "Gujarat", pinRanges: [[36, 39]], hub: "Mumbai" },
+  { name: "Rajasthan", pinRanges: [[30, 34]], hub: "Delhi" },
+  { name: "Uttar Pradesh", pinRanges: [[20, 28]], hub: "Delhi" },
+  { name: "Madhya Pradesh", pinRanges: [[45, 48]], hub: "Delhi" },
+  { name: "Punjab", pinRanges: [[14, 16]], hub: "Delhi" },
+  { name: "Haryana", pinRanges: [[12, 13]], hub: "Delhi" },
+  { name: "Kerala", pinRanges: [[67, 69]], hub: "Bengaluru" },
+  { name: "Andhra Pradesh", pinRanges: [[52, 53]], hub: "Bengaluru" },
+  { name: "Bihar", pinRanges: [[80, 85]], hub: "Kolkata" },
+  { name: "Odisha", pinRanges: [[75, 77]], hub: "Kolkata" },
+  { name: "Assam", pinRanges: [[78, 78]], hub: "Kolkata" },
+  { name: "Jharkhand", pinRanges: [[81, 83]], hub: "Kolkata" },
+  { name: "Chhattisgarh", pinRanges: [[49, 49]], hub: "Mumbai" },
+  { name: "Uttarakhand", pinRanges: [[24, 26]], hub: "Delhi" },
+  { name: "Himachal Pradesh", pinRanges: [[17, 17]], hub: "Delhi" },
+  { name: "Jammu & Kashmir", pinRanges: [[18, 19]], hub: "Delhi" },
+  { name: "Goa", pinRanges: [[40, 40]], hub: "Mumbai" },
+  { name: "Tripura", pinRanges: [[79, 79]], hub: "Kolkata" },
+];
+function stateInfoByName(name: string) {
+  const n = name.trim().toLowerCase();
+  if (!n) return null;
+  return STATE_HUBS.find((s) => s.name.toLowerCase() === n) ?? null;
+}
+/** Store city name for a hub ("Delhi" hub → "New Delhi" store). */
+function storeCityForHub(hub: HubCity): string {
+  return hub === "Delhi" ? "New Delhi" : hub;
+}
+/** 3-digit PIN overrides for prefixes shared by two states (see the
+ *  client copy in client/src/location.ts): 403 is Goa, not Maharashtra;
+ *  246/248/249/263 is Uttarakhand, not UP; 826-829 and 83x is Jharkhand,
+ *  not Bihar — incl. Ranchi 834001. */
+const PIN3_OVERRIDES: Record<string, string> = {
+  "403": "Goa",
+  "246": "Uttarakhand",
+  "248": "Uttarakhand",
+  "249": "Uttarakhand",
+  "263": "Uttarakhand",
+  "826": "Jharkhand",
+  "827": "Jharkhand",
+  "828": "Jharkhand",
+  "829": "Jharkhand",
+};
+
+/** Suggest a state from a pincode: 3-digit overrides first, then the
+ *  first 2-digit range match. Only a suggestion — the dropdown is the
+ *  authority. */
+function suggestStateForPincode(pin: string): string | null {
+  const digits = pin.trim().replace(/\D/g, "");
+  if (digits.length < 2) return null;
+  if (digits.length >= 3) {
+    const override = PIN3_OVERRIDES[digits.slice(0, 3)];
+    if (override) return override;
+    if (digits.slice(0, 2) === "83") return "Jharkhand";
+  }
+  const prefix = parseInt(digits.slice(0, 2), 10);
+  if (Number.isNaN(prefix)) return null;
+  for (const s of STATE_HUBS) {
+    for (const [lo, hi] of s.pinRanges) {
+      if (prefix >= lo && prefix <= hi) return s.name;
+    }
+  }
+  return null;
+}
+
 // Finds the store serving a city name (case-insensitive), or null.
+// "Delhi" is an alias for the "New Delhi" store (the hub is called Delhi).
 function storeForCity<T extends { city: string }>(stores: T[], city: string): T | null {
   const c = city.trim().toLowerCase();
   if (!c) return null;
-  return stores.find((s) => s.city.trim().toLowerCase() === c) ?? null;
+  const resolved = c === "delhi" ? "new delhi" : c;
+  return stores.find((s) => s.city.trim().toLowerCase() === resolved) ?? null;
 }
 
 // productId -> qty at one specific store
@@ -182,7 +270,17 @@ export async function dedupeProducts(ctx: Ctx) {
   }
 }
 
+// Warm-instance shortcut: the seed check (dedupe + stores + per-store
+// stock) costs ~4 sequential DB round trips per action call, and on the
+// free tier each round trip to the Mumbai database is slow. Once one call
+// in this function instance has verified the catalog is seeded, later
+// calls skip it — the data can only change through actions in this same
+// module, which keep it consistent. A fresh instance (cold start) always
+// runs the full check, so a wiped/empty database is still re-seeded, and
+// the dedupe still runs once per instance so the seed race stays handled.
+let seedEnsured = false;
 async function ensureSeed(ctx: Ctx) {
+  if (seedEnsured) return;
   const db = ctx.db<typeof schema>();
   await dedupeProducts(ctx);
   const existing = await db.select({ id: schema.products.id }).from(schema.products).limit(1);
@@ -191,6 +289,7 @@ async function ensureSeed(ctx: Ctx) {
   }
   await ensureStores(ctx);
   await ensureStoreStock(ctx);
+  seedEnsured = true;
 }
 
 const cartLine = z.object({ productId: z.number(), name: z.string(), price: z.number(), mrp: z.number(), unit: z.string(), imageSlug: z.string(), qty: z.number(), stock: z.number() });
@@ -250,7 +349,15 @@ export const Actions = {
     async handler(ctx, args) {
       await ensureSeed(ctx);
       const db = ctx.db<typeof schema>();
-      let rows = await db.select().from(schema.products).orderBy(desc(schema.products.featured), asc(schema.products.name));
+      // Products and stores are independent — fetch in parallel. Stores are
+      // only needed when a city is given (ensureSeed already seeded them),
+      // so a location-less browse skips that round trip entirely.
+      const hasCity = args.city.trim().length > 0;
+      const [rowsAll, stores] = await Promise.all([
+        db.select().from(schema.products).orderBy(desc(schema.products.featured), asc(schema.products.name)),
+        hasCity ? db.select().from(schema.stores).orderBy(asc(schema.stores.id)) : Promise.resolve([] as Array<typeof schema.stores.$inferSelect>),
+      ]);
+      let rows = rowsAll;
       const categories = ["All", ...Array.from(new Set(rows.map((r) => r.category)))];
       if (args.category !== "All") rows = rows.filter((r) => r.category === args.category);
       if (args.vegOnly) rows = rows.filter((r) => r.isVeg === 1);
@@ -260,11 +367,11 @@ export const Actions = {
       if (args.sort === "priceHigh") rows.sort((a, b) => b.price - a.price);
       if (args.sort === "rating") rows.sort((a, b) => b.rating - a.rating);
       if (args.sort === "discount") rows.sort((a, b) => (b.mrp - b.price) / b.mrp - (a.mrp - a.price) / a.mrp);
-      const stores = await ensureStores(ctx);
-      const localStore = storeForCity(stores, args.city);
+      const localStore = hasCity ? storeForCity(stores, args.city) : null;
       const localMap = localStore ? await localStockMap(ctx, localStore.id) : null;
+      const localFor = (r: ProductRow) => (localStore && localMap ? { qty: localMap.get(r.id) ?? 0, storeName: localStore.name, storeCity: localStore.city } : null);
       return {
-        products: rows.map((r) => toProduct(r, localStore && localMap ? { qty: localMap.get(r.id) ?? 0, storeName: localStore.name } : null)),
+        products: rows.map((r) => toProduct(r, localFor(r))),
         categories,
       };
     },
@@ -283,11 +390,14 @@ export const Actions = {
       const rows = await db.select().from(schema.products).where(eq(schema.products.id, args.id)).limit(1);
       const p = rows[0];
       if (!p) return { product: null, related: [], localAvailability: null };
-      const rel = await db.select().from(schema.products).where(eq(schema.products.category, p.category)).limit(9);
-      const stores = await ensureStores(ctx);
-      const localStore = storeForCity(stores, args.city);
+      const hasCity = args.city.trim().length > 0;
+      const [rel, stores] = await Promise.all([
+        db.select().from(schema.products).where(eq(schema.products.category, p.category)).limit(9),
+        hasCity ? db.select().from(schema.stores).orderBy(asc(schema.stores.id)) : Promise.resolve([] as Array<typeof schema.stores.$inferSelect>),
+      ]);
+      const localStore = hasCity ? storeForCity(stores, args.city) : null;
       const localMap = localStore ? await localStockMap(ctx, localStore.id) : null;
-      const localFor = (r: ProductRow) => (localStore && localMap ? { qty: localMap.get(r.id) ?? 0, storeName: localStore.name } : null);
+      const localFor = (r: ProductRow) => (localStore && localMap ? { qty: localMap.get(r.id) ?? 0, storeName: localStore.name, storeCity: localStore.city } : null);
       const localQty = localMap ? (localMap.get(p.id) ?? 0) : null;
       return {
         product: toProduct(p, localFor(p)),
@@ -296,6 +406,37 @@ export const Actions = {
           ? { storeName: localStore.name, area: localStore.area, city: localStore.city, qty: localQty, status: storeAvailability(localQty) }
           : null,
       };
+    },
+  }),
+
+  resolveLocation: defineAction({
+    description: "Resolves a delivery location: a state name (authoritative) plus a 6-digit pincode. Returns the nearest hub city and its store, or a suggested state when only a pincode is given. The pincode prefix only suggests a state — the state the customer picks always wins.",
+    request: z.object({ state: z.string().trim().max(60).default(""), pincode: z.string().trim().max(6).default("") }),
+    response: z.object({
+      ok: z.boolean(), message: z.string(),
+      state: z.string(), pincode: z.string(), hub: z.string(), storeCity: z.string(), storeName: z.string(),
+      suggestedState: z.string(),
+    }),
+    async handler(ctx, args) {
+      const fail = (message: string) => ({ ok: false, message, state: "", pincode: "", hub: "", storeCity: "", storeName: "", suggestedState: "" });
+      const pin = args.pincode.trim();
+      if (pin && !/^\d{6}$/.test(pin)) return fail("Please enter a valid 6-digit PIN code.");
+      // Pincode only: suggest a state (the customer can override it).
+      if (!args.state.trim()) {
+        if (!pin) return fail("Choose your state and enter your 6-digit PIN code.");
+        const suggested = suggestStateForPincode(pin);
+        if (!suggested) return fail("We do not deliver to this PIN code yet.");
+        const info = stateInfoByName(suggested)!;
+        const stores = await ensureStores(ctx);
+        const store = storeForCity(stores, storeCityForHub(info.hub));
+        return { ok: true, message: "", state: suggested, pincode: pin, hub: info.hub, storeCity: storeCityForHub(info.hub), storeName: store?.name ?? "", suggestedState: suggested };
+      }
+      const info = stateInfoByName(args.state);
+      if (!info) return fail("Please choose a state from the list.");
+      if (!pin) return fail("Please enter your 6-digit PIN code.");
+      const stores = await ensureStores(ctx);
+      const store = storeForCity(stores, storeCityForHub(info.hub));
+      return { ok: true, message: "", state: info.name, pincode: pin, hub: info.hub, storeCity: storeCityForHub(info.hub), storeName: store?.name ?? "", suggestedState: suggestStateForPincode(pin) ?? "" };
     },
   }),
 
@@ -349,11 +490,11 @@ export const Actions = {
   verifyOtp: defineAction({
     description: "Verifies a one-time login code and returns the signed-in customer plus a session token, creating the account on first login.",
     request: z.object({ email: z.string().trim().email().max(120), code: z.string().trim().length(6) }),
-    response: z.object({ ok: z.boolean(), sessionToken: z.string(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string(), message: z.string() }),
+    response: z.object({ ok: z.boolean(), sessionToken: z.string(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string(), state: z.string(), pincode: z.string(), message: z.string() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const email = args.email.toLowerCase();
-      const fail = { ok: false, sessionToken: "", userId: 0, name: "", email, phone: "", address: "", city: "", message: "" };
+      const fail = { ok: false, sessionToken: "", userId: 0, name: "", email, phone: "", address: "", city: "", state: "", pincode: "", message: "" };
       const rows = await db.select().from(schema.otpCodes).where(eq(schema.otpCodes.email, email)).orderBy(desc(schema.otpCodes.id)).limit(5);
       const nowMs = Date.now();
       const active = rows.filter((r) => r.expiresAt.getTime() >= nowMs);
@@ -377,7 +518,7 @@ export const Actions = {
       if (!u) return { ...fail, message: "Something went wrong. Please try again." };
       const sessionToken = await createSession(ctx, { userId: u.id });
       ctx.invalidateQueries();
-      return { ok: true, sessionToken, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city, message: "Welcome, " + u.name + "!" };
+      return { ok: true, sessionToken, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city, state: u.state, pincode: u.pincode, message: "Welcome, " + u.name + "!" };
     },
   }),
 
@@ -395,15 +536,15 @@ export const Actions = {
   getMe: defineAction({
     description: "Returns the signed-in customer's profile for a valid session token, or signedIn:false.",
     request: z.object({ sessionToken: z.string().max(200) }),
-    response: z.object({ signedIn: z.boolean(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string() }),
+    response: z.object({ signedIn: z.boolean(), userId: z.number(), name: z.string(), email: z.string(), phone: z.string(), address: z.string(), city: z.string(), state: z.string(), pincode: z.string() }),
     async handler(ctx, args) {
       const ident = await resolveSession(ctx, args.sessionToken);
-      if (!ident || ident.kind !== "user") return { signedIn: false, userId: 0, name: "", email: "", phone: "", address: "", city: "" };
+      if (!ident || ident.kind !== "user") return { signedIn: false, userId: 0, name: "", email: "", phone: "", address: "", city: "", state: "", pincode: "" };
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.users).where(eq(schema.users.id, ident.userId)).limit(1);
       const u = rows[0];
-      if (!u) return { signedIn: false, userId: 0, name: "", email: "", phone: "", address: "", city: "" };
-      return { signedIn: true, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city };
+      if (!u) return { signedIn: false, userId: 0, name: "", email: "", phone: "", address: "", city: "", state: "", pincode: "" };
+      return { signedIn: true, userId: u.id, name: u.name, email: u.email, phone: u.phone, address: u.address, city: u.city, state: u.state, pincode: u.pincode };
     },
   }),
 
@@ -477,16 +618,28 @@ export const Actions = {
   }),
 
   updateProfile: defineAction({
-    description: "Updates a customer's saved phone, delivery address and city. The city decides which store's availability the customer sees.",
-    request: z.object({ sessionToken: z.string().max(200), phone: z.string().trim().max(15), address: z.string().trim().max(300), city: z.string().trim().max(60).default("") }),
-    response: z.object({ ok: z.boolean() }),
+    description: "Updates a customer's saved phone, delivery address and location. A state + pincode sets the delivery location: the hub store city is derived server-side from the state and stored as the city, so stock always resolves from the state the customer picked.",
+    request: z.object({ sessionToken: z.string().max(200), phone: z.string().trim().max(15), address: z.string().trim().max(300), city: z.string().trim().max(60).default(""), state: z.string().trim().max(60).default(""), pincode: z.string().trim().max(6).default("") }),
+    response: z.object({ ok: z.boolean(), message: z.string(), city: z.string(), state: z.string(), pincode: z.string() }),
     async handler(ctx, args) {
       const ident = await requireSession(ctx, args.sessionToken);
-      if (ident.kind !== "user") return { ok: false };
+      if (ident.kind !== "user") return { ok: false, message: "Please sign in first.", city: "", state: "", pincode: "" };
+      let city = args.city;
+      let state = args.state;
+      let pincode = args.pincode;
+      if (state) {
+        const info = stateInfoByName(state);
+        if (!info) return { ok: false, message: "Please choose a state from the list.", city: "", state: "", pincode: "" };
+        if (!/^\d{6}$/.test(pincode)) return { ok: false, message: "Please enter a valid 6-digit PIN code.", city: "", state: "", pincode: "" };
+        state = info.name;
+        city = storeCityForHub(info.hub);
+      } else if (pincode && !/^\d{6}$/.test(pincode)) {
+        return { ok: false, message: "Please enter a valid 6-digit PIN code.", city: "", state: "", pincode: "" };
+      }
       const db = ctx.db<typeof schema>();
-      await db.update(schema.users).set({ phone: args.phone, address: args.address, city: args.city }).where(eq(schema.users.id, ident.userId));
+      await db.update(schema.users).set({ phone: args.phone, address: args.address, city, state, pincode }).where(eq(schema.users.id, ident.userId));
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, message: "Delivery details saved", city, state, pincode };
     },
   }),
 

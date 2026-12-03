@@ -90,7 +90,9 @@
 /* ── Motion ──────────────────────────────────────────────── */
 @keyframes fk-rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fk-pop { 0% { transform: scale(.85); } 60% { transform: scale(1.08); } 100% { transform: scale(1); } }
-@keyframes fk-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
+@keyframes ht-float1 { from { transform: rotate(-3deg) translateY(0); } to { transform: rotate(-3deg) translateY(-7px); } }
+@keyframes ht-float2 { from { transform: rotate(2.5deg) translateY(0); } to { transform: rotate(2.5deg) translateY(-7px); } }
+@keyframes ht-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @keyframes fk-slide-up { from { opacity: 0; transform: translate(-50%, 12px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @keyframes fk-bar-up { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fk-spin { to { transform: rotate(360deg); } }
@@ -165,8 +167,8 @@
 .ht-float-card { position: absolute; z-index: 3; background: #fff; border: 1.5px solid var(--forest); border-radius: 15px; box-shadow: 4px 4px 0 rgba(12,53,32,.85); padding: 11px 14px; font-size: .8rem; }
 .ht-float-card b { display: block; font-family: var(--font-display); font-size: .95rem; line-height: 1.2; }
 .ht-float-card span { color: var(--dim); font-weight: 600; font-size: .74rem; }
-.ht-fc1 { left: -6px; bottom: 64px; transform: rotate(-3deg); }
-.ht-fc2 { right: 2px; bottom: -4px; transform: rotate(2.5deg); background: var(--lime); color: var(--lime-ink); }
+.ht-fc1 { left: -6px; bottom: 64px; transform: rotate(-3deg); animation: ht-float1 2.6s ease-in-out .9s infinite alternate; }
+.ht-fc2 { right: 2px; bottom: -4px; transform: rotate(2.5deg); background: var(--lime); color: var(--lime-ink); animation: ht-float2 3.1s ease-in-out .9s infinite alternate; }
 .ht-fc2 span { color: #4A6423; }
 
 /* ── Trust: numbered tickets ─────────────────────────────── */
@@ -211,6 +213,14 @@
 .product-grid > *:nth-child(4) { animation-delay: .12s; } .product-grid > *:nth-child(5) { animation-delay: .16s; }
 .product-grid > *:nth-child(6) { animation-delay: .2s; } .product-grid > *:nth-child(7) { animation-delay: .24s; }
 .product-grid > *:nth-child(8) { animation-delay: .28s; } .product-grid > *:nth-child(n+9) { animation-delay: .32s; }
+
+/* ── Skeleton loading (instant shell while the store warms up) ──── */
+/* Shaped like the real cards so the first paint never shows "0 products"
+   — the layout is already there when the catalogue arrives. */
+.skeleton { background: linear-gradient(90deg, var(--surface2) 25%, #e2e6d6 50%, var(--surface2) 75%); background-size: 200% 100%; animation: ht-shimmer 1.4s linear infinite; border-radius: 12px; }
+.ht-skel-card { border: 1.5px solid var(--border); border-radius: 22px; padding: 10px 10px 12px; background: var(--surface); box-shadow: 0 3px 0 rgba(12,53,32,.14); }
+.ht-skel-img { aspect-ratio: 1 / 1; border-radius: 12px; }
+.ht-skel-line { height: 12px; }
 .ht-card-img { position: relative; aspect-ratio: 4/3; background: #E7EDDC; border-radius: 15px; overflow: hidden; border: 1px solid rgba(12,53,32,.14); }
 .ht-card-img img { width: 100%; height: 100%; object-fit: cover; }
 .ht-off-badge { position: absolute; top: 10px; left: -4px; background: var(--sun); color: #3D2A02; border: 1.5px solid var(--forest); font-size: .68rem; font-weight: 800; padding: 4px 9px; border-radius: 7px; letter-spacing: .03em; transform: rotate(-4deg); box-shadow: 2px 2px 0 rgba(12,53,32,.8); z-index: 2; }

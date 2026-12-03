@@ -36,6 +36,13 @@
       "when": 1764595200000,
       "tag": "0005_sessions_otp_admin",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796287338554,
+      "tag": "0006_user_state_pincode",
+      "breakpoints": true
     }
   ]
 }

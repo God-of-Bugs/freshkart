@@ -1,8 +1,12 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import {
+  STATES, loadLocation, saveLocation, makeLocation, suggestStateForPincode,
+  isValidPincode, storeCityForHub, type Location as DeliveryLocation,
+} from "./location";
 
 const FIELDS = actionFields<typeof Actions>();
 type Product = ApiResponse<typeof api, "listProducts">["products"][number];
@@ -43,7 +47,6 @@ const IMAGES: Record<string, string> = {
 export function imgFor(slug: string): string { return IMAGES[slug] ?? heroImg; }
 
 const inr = (n: number) => "₹" + n.toLocaleString("en-IN");
-const CITIES = ["Mumbai", "Bengaluru", "New Delhi", "Kolkata"];
 
 function availMeta(status: Product["availability"]): { label: string; color: string } {
   if (status === "in_stock") return { label: "In Stock", color: "var(--success)" };
@@ -51,7 +54,24 @@ function availMeta(status: Product["availability"]): { label: string; color: str
   return { label: "Out of Stock", color: "var(--danger)" };
 }
 
-type Session = { userId: number; name: string; email: string; phone: string; address: string; city: string; sessionToken: string };
+type Session = { userId: number; name: string; email: string; phone: string; address: string; city: string; state: string; pincode: string; sessionToken: string };
+
+// Last-known catalogue, for an instant first paint (stale-while-revalidate).
+// The products query shows this while the live list loads in the background,
+// so a repeat visit never sees an empty shop or a "0 products" flash.
+const CATALOG_CACHE_KEY = "fk_catalog_v1";
+function loadCatalogCache(): { products: Product[]; categories: string[] } | null {
+  try {
+    const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { products?: unknown; categories?: unknown };
+    if (!Array.isArray(parsed.products) || parsed.products.length === 0 || !Array.isArray(parsed.categories)) return null;
+    return parsed as { products: Product[]; categories: string[] };
+  } catch { return null; }
+}
+function saveCatalogCache(data: { products: Product[]; categories: string[] }) {
+  try { localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(data)); } catch { /* ignore */ }
+}
 // The page behind the overlays is only ever home or a product detail —
 // cart, wishlist, orders, account and admin live in drawers/modals now,
 // exactly like the approved static site.
@@ -91,8 +111,37 @@ export function App() {
   const [sort, setSort] = useState<"popular" | "priceLow" | "priceHigh" | "rating" | "discount">("popular");
   const [vegOnly, setVegOnly] = useState(false);
   const [toast, setToast] = useState("");
+  // Delivery location (Pan India, 24 states). Saved in localStorage for
+  // guests and on the profile for signed-in customers; the hub store city
+  // is what the server resolves stock from.
+  const [location, setLocation] = useState<DeliveryLocation | null>(() => loadLocation());
+  const [locationOpen, setLocationOpen] = useState(false);
+  // Quick View drawer: the product detail opens as an overlay over the
+  // grid (never a full page), so the same card can be tapped again to
+  // close it and the scroll position is kept.
+  const [quickViewId, setQuickViewId] = useState<number | null>(null);
+  const quickViewTriggerRef = useRef<HTMLElement | null>(null);
+  const [catalogCache, setCatalogCache] = useState<{ products: Product[]; categories: string[] } | null>(() => loadCatalogCache());
+  const [booted, setBooted] = useState(false);
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 2600); return () => clearTimeout(t); }, [toast]);
+
+  // First visit: ask for the delivery location before showing any stock
+  // (like the approved static site, which opens its location modal on
+  // load). Guests and brand-new visitors see it immediately; a signed-in
+  // customer whose profile already has a location is handled by the
+  // bootstrap below instead (no popup, location restored from the profile).
+  useEffect(() => {
+    if (loadLocation()) return;
+    if (!getStoredToken()) setLocationOpen(true);
+  }, []);
+  // Once the session has resolved, open the location modal if there is
+  // still no location anywhere (covers a guest session that started
+  // without one).
+  useEffect(() => {
+    if (!booted) return;
+    if (!location && !session?.city) setLocationOpen(true);
+  }, [booted]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Bootstrap the server-side session on first load: retire the old
   // client-trusted keys, validate a stored token via getMe, or start a
@@ -101,37 +150,61 @@ export function App() {
     try { localStorage.removeItem("fk_session"); localStorage.removeItem("fk_guest"); } catch { /* ignore */ }
     let cancelled = false;
     const init = async () => {
-      const token = getStoredToken();
-      if (token) {
-        try {
-          const me = await api.getMe({ sessionToken: token });
-          if (!cancelled && me.signedIn) {
-            setSession({ userId: me.userId, name: me.name, email: me.email, phone: me.phone, address: me.address, city: me.city, sessionToken: token });
-            setSessionToken(token);
-            return;
-          }
-        } catch { /* invalid/expired token — fall through to a guest session */ }
-        if (!cancelled) { storeToken(null, null); setSessionToken(null); setGuestKey(null); }
-      }
       try {
-        const g = await api.startGuestSession({});
-        if (cancelled) return;
-        storeToken(g.sessionToken, g.guestKey);
-        setSessionToken(g.sessionToken);
-        setGuestKey(g.guestKey);
-      } catch { /* offline — user queries stay disabled until a token exists */ }
+        const token = getStoredToken();
+        if (token) {
+          try {
+            const me = await api.getMe({ sessionToken: token });
+            if (!cancelled && me.signedIn) {
+              setSession({ userId: me.userId, name: me.name, email: me.email, phone: me.phone, address: me.address, city: me.city, state: me.state, pincode: me.pincode, sessionToken: token });
+              setSessionToken(token);
+              // Restore the saved delivery location from the profile
+              // (covers a signed-in customer on a device whose
+              // localStorage has no location yet) and stop the popup.
+              if (me.city) {
+                const loc = me.state && me.pincode
+                  ? makeLocation(me.state, me.pincode)
+                  : { state: "", pincode: "", hub: (me.city === "New Delhi" ? "Delhi" : me.city) as DeliveryLocation["hub"], storeCity: me.city };
+                if (loc) { saveLocation(loc); setLocation(loc); setLocationOpen(false); }
+              }
+              return;
+            }
+          } catch { /* invalid/expired token — fall through to a guest session */ }
+          if (!cancelled) { storeToken(null, null); setSessionToken(null); setGuestKey(null); }
+        }
+        try {
+          const g = await api.startGuestSession({});
+          if (cancelled) return;
+          storeToken(g.sessionToken, g.guestKey);
+          setSessionToken(g.sessionToken);
+          setGuestKey(g.guestKey);
+        } catch { /* offline — user queries stay disabled until a token exists */ }
+      } finally {
+        if (!cancelled) setBooted(true);
+      }
     };
     void init();
     return () => { cancelled = true; };
   }, []);
-  const closeOverlays = () => { setPanel(null); setAccountOpen(false); setCheckoutOpen(false); setSuccess(null); };
+  const closeOverlays = () => { setPanel(null); setAccountOpen(false); setCheckoutOpen(false); setSuccess(null); setQuickViewId(null); };
   const go = (v: View) => { closeOverlays(); setView(v); window.scrollTo({ top: 0 }); };
-  // Tapping a product opens its detail; tapping the same product again
-  // closes it (the double-tap bug: a second tap used to do nothing).
+  // Tapping a product opens its Quick View drawer over the grid; tapping
+  // the same product again closes it (the double-tap fix). The grid stays
+  // visible behind the drawer and the scroll position is kept — the detail
+  // used to replace the whole page, so there was nothing left to tap.
   const openProduct = (id: number) => {
-    if (view.kind === "detail" && view.id === id) go({ kind: "home" });
-    else go({ kind: "detail", id });
+    if (quickViewId === id) { setQuickViewId(null); return; }
+    quickViewTriggerRef.current = document.activeElement as HTMLElement | null;
+    setQuickViewId(id);
   };
+  const closeQuickView = () => {
+    setQuickViewId(null);
+    // Return focus to the card that opened the drawer.
+    quickViewTriggerRef.current?.focus?.();
+  };
+  // The full product page (deep read) — reached from the drawer's
+  // "View full details →" link.
+  const goDetail = (id: number) => { setQuickViewId(null); go({ kind: "detail", id }); };
   // Nav buttons toggle their panel: one tap opens it, tapping the same
   // button again closes it (the static site's drawer toggle-close).
   const togglePanel = (p: PanelKind) => {
@@ -149,9 +222,28 @@ export function App() {
     setCheckoutOpen(true);
   };
   const closeCheckout = () => { setCheckoutOpen(false); setSuccess(null); };
-  const city = session?.city ?? "";
+  // The delivery location decides which hub store's stock the customer
+  // sees. A saved location wins; a signed-in profile city is the fallback
+  // (restored into `location` by the bootstrap above).
+  const city = location?.storeCity ?? session?.city ?? "";
 
-  const productsQ = useQuery({ queryKey: ["products", search, category, sort, vegOnly, city], queryFn: () => api.listProducts({ search, category, vegOnly, sort, city }) });
+  const isDefaultView = search.trim() === "" && category === "All" && sort === "popular" && !vegOnly;
+  // Stale-while-revalidate: the last-known catalogue paints instantly
+  // (placeholderData) while the live list refreshes in the background, so
+  // a repeat visit never sees an empty shop. Fresh data is cached for the
+  // next visit. First visits (no cache) show skeleton cards, never "0".
+  const productsQ = useQuery({
+    queryKey: ["products", search, category, sort, vegOnly, city],
+    queryFn: () => api.listProducts({ search, category, vegOnly, sort, city }),
+    placeholderData: isDefaultView ? (catalogCache ?? undefined) : undefined,
+    staleTime: 5 * 60 * 1000,
+  });
+  useEffect(() => {
+    if (isDefaultView && productsQ.data && productsQ.data.products.length > 0) {
+      saveCatalogCache(productsQ.data);
+      setCatalogCache(productsQ.data);
+    }
+  }, [productsQ.data, isDefaultView]);
   const cartQ = useQuery({ queryKey: ["cart", sessionToken], queryFn: () => api.getCart({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken });
   const wishQ = useQuery({ queryKey: ["wishlist", sessionToken], queryFn: () => api.getWishlist({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken });
   const ordersQ = useQuery({ queryKey: ["orders", sessionToken], queryFn: () => api.listOrders({ sessionToken: sessionToken ?? "" }), enabled: !!sessionToken && panel === "orders" });
@@ -159,17 +251,19 @@ export function App() {
   // Lock the page scroll while a drawer/modal is open, and let Escape close
   // the topmost overlay (same as the static site).
   useEffect(() => {
-    if (!panel && !accountOpen && !checkoutOpen) return;
+    if (!panel && !accountOpen && !checkoutOpen && quickViewId == null && !locationOpen) return;
     document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (checkoutOpen) closeCheckout();
       else if (accountOpen) setAccountOpen(false);
+      else if (locationOpen) setLocationOpen(false);
+      else if (quickViewId != null) closeQuickView();
       else setPanel(null);
     };
     document.addEventListener("keydown", onKey);
     return () => { document.body.style.overflow = ""; document.removeEventListener("keydown", onKey); };
-  }, [panel, accountOpen, checkoutOpen]);
+  }, [panel, accountOpen, checkoutOpen, quickViewId, locationOpen]);
 
   const cartQty = useMemo(() => { const m = new Map<number, number>(); for (const l of cartQ.data?.lines ?? []) m.set(l.productId, l.qty); return m; }, [cartQ.data]);
   const wishIds = useMemo(() => new Set(wishQ.data?.ids ?? []), [wishQ.data]);
@@ -206,6 +300,32 @@ export function App() {
     qc.invalidateQueries();
   };
 
+  // Confirm a delivery location (state + pincode) from the location modal.
+  // The server resolves the hub authoritatively; the location is saved for
+  // the session (localStorage) and, when signed in, on the profile too.
+  // Returns an error message, or null on success.
+  const confirmLocation = async (state: string, pincode: string): Promise<string | null> => {
+    if (!state) return "Please choose your state.";
+    if (!isValidPincode(pincode)) return "Please enter a valid 6-digit PIN code.";
+    try {
+      const r = await api.resolveLocation({ state, pincode });
+      if (!r.ok) return r.message || "Could not set this location.";
+      const loc: DeliveryLocation = { state: r.state, pincode: r.pincode, hub: r.hub as DeliveryLocation["hub"], storeCity: r.storeCity };
+      saveLocation(loc);
+      setLocation(loc);
+      setLocationOpen(false);
+      if (session) {
+        const upd = await api.updateProfile({ sessionToken: session.sessionToken, phone: session.phone, address: session.address, city: r.storeCity, state: r.state, pincode: r.pincode });
+        if (upd.ok) setSession({ ...session, city: upd.city, state: upd.state, pincode: upd.pincode });
+      }
+      qc.invalidateQueries({ queryKey: ["products"] });
+      setToast(`Showing stock for ${r.state} · ${r.pincode}`);
+      return null;
+    } catch (e) {
+      return e instanceof Error ? e.message : "Could not set this location. Please try again.";
+    }
+  };
+
   // Payment seam (FIX_SPEC §9 C9): the deferred payment calls still take the
   // legacy client key. Only those two calls use it.
   const legacyUserKey = session ? "user:" + session.userId : (guestKey ?? "guest:anon");
@@ -234,9 +354,9 @@ export function App() {
               <span className="font-display ht-brand-name">Fresh<span className="ht-brand-kart">Kart</span></span>
               <span className="block ht-brand-tag">Groceries in 30 minutes</span>
             </button>
-            <button aria-label={`Deliver to ${city || "set your location"}`} onClick={() => { setPanel(null); setAccountOpen(true); }} className="ht-loc-btn max-sm:hidden">
+            <button aria-label={location ? `Deliver to ${location.state}, ${location.pincode}` : "Set your delivery location"} onClick={() => setLocationOpen(true)} className="ht-loc-btn max-sm:hidden">
               <span aria-hidden>📍</span>
-              <span className="text-left"><span className="ht-loc-main">{city || "Set your location"}</span><br /><span className="ht-loc-sub">Tap to choose where to deliver</span></span>
+              <span className="text-left"><span className="ht-loc-main">{location ? location.state : (session?.city || "Set your location")}</span><br /><span className="ht-loc-sub">{location ? `Deliver to ${location.pincode}` : "Tap to choose where to deliver"}</span></span>
             </button>
             <div className="ht-search flex-1 hidden md:flex">
               <span aria-hidden>🔍</span>
@@ -272,8 +392,8 @@ export function App() {
             products={productsQ.data?.products ?? []} categories={productsQ.data?.categories ?? ["All"]}
             loading={productsQ.isPending} error={productsQ.isError}
             category={category} setCategory={setCategory} sort={sort} setSort={setSort}
-            vegOnly={vegOnly} setVegOnly={setVegOnly} search={search} city={city} signedIn={!!session}
-            onSetLocation={toggleAccount}
+            vegOnly={vegOnly} setVegOnly={setVegOnly} search={search} location={location}
+            onSetLocation={() => setLocationOpen(true)}
             cartQty={cartQty} wishIds={wishIds}
             onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
             onWish={(id) => toggleWish.mutate(id)}
@@ -282,13 +402,13 @@ export function App() {
           />
         )}
         {view.kind === "detail" && (
-          <DetailView id={view.id} city={city} signedIn={!!session} cartQty={cartQty} wishIds={wishIds}
+          <DetailView id={view.id} city={city} location={location} cartQty={cartQty} wishIds={wishIds}
             onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
             onWish={(id) => toggleWish.mutate(id)}
-            onOpen={openProduct}
+            onOpen={goDetail}
             onNotify={(p) => setToast(`We'll let you know when ${p.name} is back in stock`)}
             onBack={() => go({ kind: "home" })} onCart={() => togglePanel("cart")}
-            onSetLocation={toggleAccount} />
+            onSetLocation={() => setLocationOpen(true)} />
         )}
       </main>
 
@@ -356,6 +476,22 @@ export function App() {
           <AdminView setToast={setToast} onOpen={openProduct} />
         </Drawer>
       )}
+      {/* ── Location modal (opens on first load, like the static site) ── */}
+      {locationOpen && (
+        <Modal onClose={() => setLocationOpen(false)}>
+          <LocationView initialState={location?.state ?? ""} initialPincode={location?.pincode ?? ""} onConfirm={confirmLocation} />
+        </Modal>
+      )}
+      {/* ── Quick View drawer (product detail as an overlay) ── */}
+      {quickViewId != null && (
+        <QuickView id={quickViewId} city={city} location={location} cartQty={cartQty} wishIds={wishIds}
+          onQty={(id, q) => setQty.mutate({ productId: id, qty: q })}
+          onWish={(id) => toggleWish.mutate(id)}
+          onNotify={(p) => setToast(`We'll let you know when ${p.name} is back in stock`)}
+          onClose={closeQuickView} onFullDetails={goDetail}
+          onCart={() => { setQuickViewId(null); togglePanel("cart"); }}
+          onSetLocation={() => { setQuickViewId(null); setLocationOpen(true); }} />
+      )}
       {accountOpen && (
         <Modal onClose={() => setAccountOpen(false)}>
           <AccountView session={session} guestKey={guestKey} applySession={applySession} setToast={setToast} onOrders={() => { setAccountOpen(false); setPanel("orders"); }} />
@@ -405,14 +541,14 @@ export function App() {
 }
 
 /* ── Drawer + modal shells (same pattern as the approved static site) ── */
-function Drawer({ title, sub, wide, foot, onClose, children }: { title: string; sub?: string; wide?: boolean; foot?: ReactNode; onClose: () => void; children: ReactNode }) {
+function Drawer({ title, sub, wide, foot, onClose, focusOnOpen, children }: { title: string; sub?: string; wide?: boolean; foot?: ReactNode; onClose: () => void; focusOnOpen?: boolean; children: ReactNode }) {
   return (
     <>
       <div className="ht-scrim" onClick={onClose} aria-hidden="true" />
       <aside className={`ht-drawer${wide ? " ht-drawer-wide" : ""}`} role="dialog" aria-label={title}>
         <div className="ht-drawer-head">
           <div><h3>{title}</h3>{sub ? <p>{sub}</p> : null}</div>
-          <button className="ht-icon-btn" onClick={onClose} aria-label={`Close ${title}`}>✕</button>
+          <button className="ht-icon-btn" onClick={onClose} aria-label={`Close ${title}`} autoFocus={focusOnOpen}>✕</button>
         </div>
         <div className="ht-drawer-body">{children}</div>
         {foot ? <div className="ht-drawer-foot">{foot}</div> : null}
@@ -459,19 +595,67 @@ function HomeView(props: {
   category: string; setCategory: (c: string) => void;
   sort: "popular" | "priceLow" | "priceHigh" | "rating" | "discount"; setSort: (s: "popular" | "priceLow" | "priceHigh" | "rating" | "discount") => void;
   vegOnly: boolean; setVegOnly: (v: boolean) => void; search: string;
-  city: string; signedIn: boolean; onSetLocation: () => void;
+  location: DeliveryLocation | null; onSetLocation: () => void;
   cartQty: Map<number, number>; wishIds: Set<number>;
   onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void; onNotify: (p: Product) => void;
 }) {
-  const featured = props.products.filter((p) => p.featured);
+  // Today's Best Deals, like the approved static site: the biggest savings
+  // (20% off or more), best discount first, top 4 only.
+  const deals = useMemo(() => props.products
+    .filter((p) => p.mrp > p.price && (p.mrp - p.price) / p.mrp >= 0.2)
+    .sort((a, b) => (b.mrp - b.price) / b.mrp - (a.mrp - a.price) / a.mrp)
+    .slice(0, 4), [props.products]);
   // Hero stat is the live catalogue size: unique products, not duplicated rows.
   const uniqueCount = new Set(props.products.map((p) => p.name)).size;
   const scrollToShop = () => { document.getElementById("ht-shop")?.scrollIntoView({ behavior: "smooth", block: "start" }); };
-  const justArrived = featured[0];
+  const justArrived = deals[0];
+  const hasLocation = props.location != null;
+  const loadingEmpty = props.loading && props.products.length === 0;
+  // Stock line under the grid heading, like the static site.
+  const stockLine = hasLocation
+    ? `Showing stock for ${props.location!.state} · ${props.location!.pincode} only`
+    : "Set your delivery location to see live stock for your area";
+
+  // Hero entrance + photo parallax, exactly like the static site's
+  // hand-built motion (Web Animations API, staggered settle; the photo
+  // drifts gently with the pointer on desktop).
+  const heroRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const hero = heroRef.current;
+    if (!hero || reduceMotion) return;
+    const items = hero.querySelectorAll(".ht-hero-text > *, .ht-arch-wrap");
+    items.forEach((el, i) => {
+      (el as HTMLElement).animate(
+        [
+          { opacity: 0, transform: "translateY(22px) scale(.985)" },
+          { opacity: 1, transform: "translateY(0) scale(1)", offset: 0.72 },
+          { opacity: 1, transform: "translateY(0) scale(1)" },
+        ],
+        { duration: 620, delay: 90 * i, easing: "cubic-bezier(.22,1.25,.36,1)", fill: "backwards" },
+      );
+    });
+    const wrap = hero.querySelector(".ht-arch-wrap") as HTMLElement | null;
+    if (!wrap || !window.matchMedia("(pointer: fine)").matches) return;
+    const onMove = (e: MouseEvent) => {
+      const r = wrap.getBoundingClientRect();
+      const x = (e.clientX - r.left) / r.width - 0.5;
+      const y = (e.clientY - r.top) / r.height - 0.5;
+      const img = wrap.querySelector(".ht-arch-img img") as HTMLElement | null;
+      if (img) img.style.transform = `scale(1.06) translate(${x * -10}px, ${y * -8}px)`;
+    };
+    const onLeave = () => {
+      const img = wrap.querySelector(".ht-arch-img img") as HTMLElement | null;
+      if (img) img.style.transform = "";
+    };
+    wrap.addEventListener("mousemove", onMove);
+    wrap.addEventListener("mouseleave", onLeave);
+    return () => { wrap.removeEventListener("mousemove", onMove); wrap.removeEventListener("mouseleave", onLeave); };
+  }, []);
   return (
     <div>
       {/* ── Hero: harvest board (arch photo + rotating badge) ── */}
-      <section className="ht-hero" aria-label="Fresh groceries">
+      <section className="ht-hero" aria-label="Fresh groceries" ref={heroRef}>
         <div className="ht-hero-text">
           <span className="ht-hero-badge">Live now · Morning harvest is in</span>
           <h1 className="ht-h1 font-display">Morning-<span className="ht-outline">fresh,</span><br />market-honest,<br /><em>home in 30 min.</em></h1>
@@ -486,13 +670,13 @@ function HomeView(props: {
             <div><span>Rated by you</span><b>4.8 / 5 ★</b></div>
           </div>
           <div className="ht-hero-stats">
-            <div><b>{uniqueCount}</b><span>Fresh picks daily</span></div>
-            <div><b>{CITIES.length} cities</b><span>Live stock, per city</span></div>
+            <div><b>{loadingEmpty ? "…" : uniqueCount}</b><span>Fresh picks daily</span></div>
+            <div><b>{STATES.length} states</b><span>Pan-India delivery</span></div>
             <div><b>₹499+</b><span>Free delivery</span></div>
           </div>
         </div>
         <div className="ht-arch-wrap">
-          <div className="ht-arch-img"><img src={heroImg} alt="A colourful market stall of fresh vegetables and fruit" /></div>
+          <div className="ht-arch-img"><img src={heroImg} alt="A colourful market stall of fresh vegetables and fruit" fetchPriority="high" /></div>
           <div className="ht-spin-badge" aria-hidden="true">
             <svg viewBox="0 0 120 120"><defs><path id="htCircPath" d="M60,60 m-46,0 a46,46 0 1,1 92,0 a46,46 0 1,1 -92,0" /></defs><circle cx="60" cy="60" r="58" fill="#FFFDF4" stroke="#0C3520" strokeWidth="1.5" /><text fontSize="12.5" fontWeight="800" letterSpacing="3.5" fill="#0C3520"><textPath href="#htCircPath">FRESH • DAILY • FRESHKART • </textPath></text></svg>
             <span className="ht-spin-core">🌿</span>
@@ -517,14 +701,14 @@ function HomeView(props: {
         ))}
       </div>
 
-      {props.signedIn && !props.city && (
+      {!hasLocation && (
         <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 flex flex-wrap items-center gap-3">
-          <p className="text-sm"><strong>Set your delivery city</strong> <span className="text-[var(--dim)]">to see live availability at the store near you.</span></p>
-          <button onClick={props.onSetLocation} className="btn-primary rounded-full font-bold px-4 py-2 text-sm ml-auto" aria-label="Set your delivery city">Set Location</button>
+          <p className="text-sm"><strong>Set your delivery location</strong> <span className="text-[var(--dim)]">to see live availability at the store near you.</span></p>
+          <button onClick={props.onSetLocation} className="btn-primary rounded-full font-bold px-4 py-2 text-sm ml-auto" aria-label="Set your delivery location">Set Location</button>
         </div>
       )}
-      {props.city && (
-        <p className="mt-3 text-sm text-[var(--dim)]">Showing availability for <strong className="text-[var(--text)]">📍 {props.city}</strong> — stock at your nearest FreshKart store.</p>
+      {hasLocation && (
+        <p className="mt-3 text-sm text-[var(--dim)]">Showing availability for <strong className="text-[var(--text)]">📍 {props.location!.state} · {props.location!.pincode}</strong> — stock at your nearest FreshKart store ({props.location!.storeCity}).</p>
       )}
 
       <div className="ht-controls" id="ht-shop">
@@ -551,33 +735,52 @@ function HomeView(props: {
               <option value="rating">Rating</option>
             </select>
           </label>
-          <span className="text-sm text-[var(--dim)] ml-auto font-bold" role="status">{props.products.length} products</span>
+          <span className="text-sm text-[var(--dim)] ml-auto font-bold" role="status">{loadingEmpty ? "…" : props.products.length === 1 ? "1 product" : `${props.products.length} products`}</span>
         </div>
       </div>
 
-      {props.loading && <p className="py-16 text-center text-[var(--dim)]">Loading fresh stock…</p>}
       {props.error && <p className="py-16 text-center text-[var(--danger)]">Products could not be loaded. Please refresh the page and try again.</p>}
-      {!props.loading && props.products.length === 0 && (
-        <EmptyState icon="🔍" title="Nothing found" sub={`No products match "${props.search}". Check the spelling or try a different category.`} action="View All Products" onAction={() => props.setCategory("All")} />
+      {/* Skeleton shop while the first load is still coming in — the shell
+          (header, hero, controls, card shapes) is already painted, so the
+          page never shows "0 products" or a bare spinner. */}
+      {loadingEmpty && !props.error && (
+        <>
+          <p className="text-center text-sm text-[var(--dim)] pt-4" role="status">Warming up the store… fresh stock is on its way.</p>
+          <section className="ht-block" aria-label="Today's best deals">
+            <div className="ht-section-head"><span className="ht-sec-index">01</span><div><h2 className="font-display">Today's Best Deals</h2><p>Biggest savings, refreshed daily — hand-picked this morning</p></div></div>
+            <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4" aria-hidden="true">
+              {[0, 1, 2, 3].map((i) => <ProductCardSkeleton key={i} />)}
+            </div>
+          </section>
+          <section className="ht-block" aria-label="All products">
+            <div className="ht-section-head"><span className="ht-sec-index">02</span><div><h2 className="font-display">All Products</h2><p>{stockLine}</p></div></div>
+            <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4" aria-hidden="true">
+              {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => <ProductCardSkeleton key={i} />)}
+            </div>
+          </section>
+        </>
+      )}
+      {!props.loading && props.products.length === 0 && !props.error && (
+        <EmptyState icon="🔍" title="No products found" sub="Try a different search or category." action="View All Products" onAction={() => props.setCategory("All")} />
       )}
 
-      {props.category === "All" && !props.search && featured.length > 0 && (
+      {!loadingEmpty && props.category === "All" && !props.search && deals.length > 0 && (
         <section className="ht-block" aria-label="Today's best deals">
           <div className="ht-section-head"><span className="ht-sec-index">01</span><div><h2 className="font-display">Today's Best Deals</h2><p>Biggest savings, refreshed daily — hand-picked this morning</p></div></div>
           <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4">
-            {featured.map((p) => (
-              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} onNotify={() => props.onNotify(p)} />
+            {deals.map((p) => (
+              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} onNotify={() => props.onNotify(p)} hasLocation={hasLocation} onSetLocation={props.onSetLocation} />
             ))}
           </div>
         </section>
       )}
 
-      {props.products.length > 0 && (
+      {!loadingEmpty && props.products.length > 0 && (
         <section className="ht-block" aria-label="All products">
-          <div className="ht-section-head"><span className="ht-sec-index">02</span><div><h2 className="font-display">{props.category === "All" ? "All Products" : props.category}</h2><p>{props.category === "All" ? "Showing stock for your delivery location only" : `${props.products.length} products in ${props.category}`}</p></div></div>
+          <div className="ht-section-head"><span className="ht-sec-index">02</span><div><h2 className="font-display">{props.category === "All" ? "All Products" : props.category}</h2><p>{stockLine}</p></div></div>
           <div className="product-grid grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4 py-4">
             {props.products.map((p) => (
-              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} onNotify={() => props.onNotify(p)} />
+              <ProductCard key={p.id} p={p} qty={props.cartQty.get(p.id) ?? 0} wished={props.wishIds.has(p.id)} onQty={(q) => props.onQty(p.id, q)} onWish={() => props.onWish(p.id)} onOpen={() => props.onOpen(p.id)} onNotify={() => props.onNotify(p)} hasLocation={hasLocation} onSetLocation={props.onSetLocation} />
             ))}
           </div>
         </section>
@@ -646,7 +849,7 @@ function Footer(props: { categories: string[]; onCategory: (c: string) => void; 
 }
 
 /* ── Product card: harvest ticket (same structure as the static site) ─── */
-export function ProductCard({ p, qty, wished, onQty, onWish, onOpen, onNotify }: { p: Product; qty: number; wished: boolean; onQty: (q: number) => void; onWish: () => void; onOpen: () => void; onNotify: () => void }) {
+export function ProductCard({ p, qty, wished, onQty, onWish, onOpen, onNotify, hasLocation, onSetLocation }: { p: Product; qty: number; wished: boolean; onQty: (q: number) => void; onWish: () => void; onOpen: () => void; onNotify: () => void; hasLocation: boolean; onSetLocation: () => void }) {
   const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
   const effStock = p.localQty ?? p.stock;
   const meta = availMeta(p.availability);
@@ -674,11 +877,13 @@ export function ProductCard({ p, qty, wished, onQty, onWish, onOpen, onNotify }:
         <p className="flex items-center gap-1.5 text-[11px] font-bold mt-1.5">
           <span className="status-dot" style={{ background: meta.color }} aria-hidden />
           <span style={{ color: meta.color }}>{meta.label}</span>
-          {p.localStoreName && <span className="text-[var(--dim)] font-semibold truncate">· at {p.localStoreName}</span>}
+          {p.localCity && <span className="text-[var(--dim)] font-semibold truncate">· in {p.localCity}</span>}
         </p>
         <div className="ht-card-foot">
           <div><span className="font-extrabold text-lg">{inr(p.price)}</span>{p.mrp > p.price && <span className="text-[var(--dim)] line-through text-xs ml-1.5">{inr(p.mrp)}</span>}</div>
-          {effStock === 0 ? (
+          {!hasLocation ? (
+            <button aria-label={`Set your delivery location to add ${p.name} to cart`} onClick={onSetLocation} className="ht-notify-btn">Set location</button>
+          ) : effStock === 0 ? (
             <button aria-label={`Notify me when ${p.name} is back in stock`} onClick={onNotify} className="ht-notify-btn">Notify me</button>
           ) : qty === 0 ? (
             <button aria-label={`Add ${p.name} to cart`} onClick={() => onQty(1)} className="ht-add-btn">ADD</button>
@@ -695,9 +900,112 @@ export function ProductCard({ p, qty, wished, onQty, onWish, onOpen, onNotify }:
   );
 }
 
-/* ── Detail ───────────────────────────────── */
-function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpen, onNotify, onBack, onCart, onSetLocation }: {
-  id: number; city: string; signedIn: boolean; cartQty: Map<number, number>; wishIds: Set<number>;
+/* ── Skeleton product card — same shape as a real card, so the grid does
+   not jump when the live products land. Shown while the first load is
+   still coming in (never a "0 products" flash). ── */
+export function ProductCardSkeleton() {
+  return (
+    <article className="ht-skel-card" aria-hidden="true">
+      <div className="ht-card-img"><div className="skeleton w-full h-full" /></div>
+      <div className="ht-card-body">
+        <div className="skeleton ht-skel-line w-16" />
+        <div className="skeleton ht-skel-line w-11/12 mt-1" />
+        <div className="skeleton ht-skel-line w-8 mt-1" />
+        <div className="skeleton ht-skel-line w-20 mt-1" />
+        <div className="ht-card-foot">
+          <div className="skeleton ht-skel-line w-16" />
+          <div className="skeleton ht-skel-line w-14 h-9 rounded-full" />
+        </div>
+      </div>
+    </article>
+  );
+}
+
+/* ── Product detail body — shared by the full page and the Quick View
+   drawer, so both show the same photo, price, stock and actions. ── */
+type LocalAvailability = ApiResponse<typeof api, "getProduct">["localAvailability"];
+function ProductDetailBody(props: {
+  p: Product; local: LocalAvailability; qty: number; wished: boolean; hasLocation: boolean;
+  onQty: (q: number) => void; onWish: () => void; onNotify: () => void;
+  onCart: () => void; onSetLocation: () => void; compact?: boolean;
+}) {
+  const { p } = props;
+  const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
+  const effStock = p.localQty ?? p.stock;
+  const meta = availMeta(p.availability);
+  const local = props.local;
+  return (
+    <div className={props.compact ? "space-y-4" : "grid md:grid-cols-2 gap-6 mt-2"}>
+      <div className="relative rounded-3xl overflow-hidden border border-[var(--border)]">
+        <img src={imgFor(p.imageSlug)} alt={p.name} className="w-full aspect-[4/3] object-cover" />
+        {off >= 10 && <span className="absolute top-3 left-3 bg-[var(--accent2)] text-white text-sm font-extrabold px-3 py-1.5 rounded-full">{off}% OFF</span>}
+      </div>
+      <div>
+        <p className="text-xs font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.category} · {p.brand}</p>
+        <h1 className="font-display text-3xl font-extrabold mt-1">{p.name}</h1>
+        <p className="mt-2"><span className="bg-[var(--surface2)] font-bold text-sm px-2.5 py-1 rounded-full"><span className="ht-stars" aria-hidden>★★★★★</span> {p.rating.toFixed(1)}</span> <span className="text-[var(--dim)] text-sm ml-2">{p.unit}</span></p>
+        <p className="text-[var(--dim)] leading-relaxed mt-3">{p.description}</p>
+        <div className="flex items-end gap-3 mt-5">
+          <span className="font-display text-4xl font-extrabold">{inr(p.price)}</span>
+          {p.mrp > p.price && <><span className="text-[var(--dim)] line-through text-lg">{inr(p.mrp)}</span><span className="text-[var(--accent2)] font-extrabold">You save {inr(p.mrp - p.price)}</span></>}
+        </div>
+        <p className="text-sm mt-2 flex items-center gap-2 flex-wrap">
+          <span className="status-dot" style={{ background: meta.color }} aria-hidden />
+          {p.availability === "out_of_stock"
+            ? <span className="font-bold" style={{ color: meta.color }}>{local ? `Out of stock at your ${local.city} store right now` : "Out of stock right now"}</span>
+            : p.availability === "low_stock"
+              ? <span className="font-bold" style={{ color: meta.color }}>Low stock — only {effStock} left, order soon</span>
+              : <span className="font-bold" style={{ color: meta.color }}>In stock ({effStock} available{local ? ` in ${local.city}` : ""})</span>}
+        </p>
+
+        {local ? (
+          <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="font-bold text-sm">Availability near you</p>
+            <p className="text-sm text-[var(--dim)] mt-1">🏬 {local.storeName} · {local.area}, {local.city}</p>
+            <p className="flex items-center gap-1.5 text-sm font-bold mt-2">
+              <span className="status-dot" style={{ background: availMeta(local.status).color }} aria-hidden />
+              <span style={{ color: availMeta(local.status).color }}>
+                {local.status === "in_stock" ? `In stock · ${local.qty} available` : local.status === "low_stock" ? `Low stock · only ${local.qty} left` : "Out of stock at this store"}
+              </span>
+            </p>
+          </div>
+        ) : (
+          <div className="mt-4 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-sm text-[var(--dim)]">Set your delivery location to see availability at the store near you.</p>
+            <button onClick={props.onSetLocation} className="btn-primary rounded-full font-bold px-4 py-2 text-sm mt-2" aria-label="Set your delivery location">Set My Location</button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-3 mt-6">
+          {!props.hasLocation ? (
+            <button aria-label={`Set your delivery location to add ${p.name} to cart`} onClick={props.onSetLocation} className="btn-primary rounded-full font-extrabold px-8 py-3.5">📍 Set Location to Add</button>
+          ) : props.qty === 0 ? (
+            <button aria-label={`Add ${p.name} to cart`} disabled={effStock === 0} onClick={() => props.onQty(1)} className="btn-primary rounded-full font-extrabold px-8 py-3.5 disabled:opacity-40">🛒 Add to Cart</button>
+          ) : (
+            <div className="flex items-center gap-2 bg-[var(--accent)] text-[var(--on-accent)] rounded-full px-2 py-1.5">
+              <button aria-label="Decrease quantity" onClick={() => props.onQty(props.qty - 1)} className="w-10 h-10 font-extrabold text-xl">−</button>
+              <span className="font-extrabold text-lg min-w-[1.5rem] text-center">{props.qty}</span>
+              <button aria-label="Increase quantity" onClick={() => props.onQty(Math.min(props.qty + 1, effStock))} className="w-10 h-10 font-extrabold text-xl">+</button>
+            </div>
+          )}
+          {props.qty > 0 && <button onClick={props.onCart} className="rounded-full bg-[var(--accent2)] text-white font-extrabold px-8 py-3.5">Go to Checkout →</button>}
+          <button aria-label="Toggle wishlist" onClick={() => props.onWish()} className="rounded-full border border-[var(--border)] font-bold px-6 py-3.5">{props.wished ? "❤️ Wishlisted" : "🤍 Wishlist"}</button>
+        </div>
+        {!props.compact && (
+          <div className="ht-trust mt-7">
+            <div className="ht-trust-item" data-no="01"><span className="ht-trust-ic" aria-hidden>🚀</span><div><b>30 min</b><span>Fast delivery</span></div></div>
+            <div className="ht-trust-item" data-no="02"><span className="ht-trust-ic" aria-hidden>🌿</span><div><b>Fresh</b><span>Quality checked</span></div></div>
+            <div className="ht-trust-item" data-no="03"><span className="ht-trust-ic" aria-hidden>↩️</span><div><b>Easy Returns</b><span>Instant refund</span></div></div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ── Detail (full page — the deep read, reached from Quick View) ── */
+function DetailView({ id, city, location, cartQty, wishIds, onQty, onWish, onOpen, onNotify, onBack, onCart, onSetLocation }: {
+  id: number; city: string; location: DeliveryLocation | null; cartQty: Map<number, number>; wishIds: Set<number>;
   onQty: (id: number, q: number) => void; onWish: (id: number) => void; onOpen: (id: number) => void; onNotify: (p: Product) => void;
   onBack: () => void; onCart: () => void; onSetLocation: () => void;
 }) {
@@ -705,86 +1013,55 @@ function DetailView({ id, city, signedIn, cartQty, wishIds, onQty, onWish, onOpe
   if (q.isPending) return <p className="py-16 text-center text-[var(--dim)]">Loading…</p>;
   const p = q.data?.product;
   if (!p) return <EmptyState icon="😕" title="Product not found" sub="This product is no longer available." action="Back to Shop" onAction={onBack} />;
-  const qty = cartQty.get(p.id) ?? 0;
-  const off = p.mrp > p.price ? Math.round(((p.mrp - p.price) / p.mrp) * 100) : 0;
-  const effStock = p.localQty ?? p.stock;
-  const meta = availMeta(p.availability);
-  const local = q.data?.localAvailability ?? null;
   return (
     <div className="py-5">
       <button onClick={onBack} className="font-bold text-[var(--accent)] min-h-[2.75rem]" aria-label="Back to products">← All Products</button>
-      <div className="grid md:grid-cols-2 gap-6 mt-2">
-        <div className="relative rounded-3xl overflow-hidden border border-[var(--border)]">
-          <img src={imgFor(p.imageSlug)} alt={p.name} className="w-full aspect-[4/3] object-cover" />
-          {off >= 10 && <span className="absolute top-3 left-3 bg-[var(--accent2)] text-white text-sm font-extrabold px-3 py-1.5 rounded-full">{off}% OFF</span>}
-        </div>
-        <div>
-          <p className="text-xs font-bold text-[var(--dim)] uppercase tracking-wide">{p.isVeg ? "🟢 Veg" : "🔴 Non-Veg"} · {p.category} · {p.brand}</p>
-          <h1 className="font-display text-3xl font-extrabold mt-1">{p.name}</h1>
-          <p className="mt-2"><span className="bg-[var(--surface2)] font-bold text-sm px-2.5 py-1 rounded-full"><span className="ht-stars" aria-hidden>★★★★★</span> {p.rating.toFixed(1)}</span> <span className="text-[var(--dim)] text-sm ml-2">{p.unit}</span></p>
-          <p className="text-[var(--dim)] leading-relaxed mt-3">{p.description}</p>
-          <div className="flex items-end gap-3 mt-5">
-            <span className="font-display text-4xl font-extrabold">{inr(p.price)}</span>
-            {p.mrp > p.price && <><span className="text-[var(--dim)] line-through text-lg">{inr(p.mrp)}</span><span className="text-[var(--accent2)] font-extrabold">You save {inr(p.mrp - p.price)}</span></>}
-          </div>
-          <p className="text-sm mt-2 flex items-center gap-2 flex-wrap">
-            <span className="status-dot" style={{ background: meta.color }} aria-hidden />
-            {p.availability === "out_of_stock"
-              ? <span className="font-bold" style={{ color: meta.color }}>{local ? `Out of stock at your ${local.city} store right now` : "Out of stock right now"}</span>
-              : p.availability === "low_stock"
-                ? <span className="font-bold" style={{ color: meta.color }}>Low stock — only {effStock} left, order soon</span>
-                : <span className="font-bold" style={{ color: meta.color }}>In stock ({effStock} available{local ? ` in ${local.city}` : ""})</span>}
-          </p>
-
-          {local ? (
-            <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
-              <p className="font-bold text-sm">Availability near you</p>
-              <p className="text-sm text-[var(--dim)] mt-1">🏬 {local.storeName} · {local.area}, {local.city}</p>
-              <p className="flex items-center gap-1.5 text-sm font-bold mt-2">
-                <span className="status-dot" style={{ background: availMeta(local.status).color }} aria-hidden />
-                <span style={{ color: availMeta(local.status).color }}>
-                  {local.status === "in_stock" ? `In stock · ${local.qty} available` : local.status === "low_stock" ? `Low stock · only ${local.qty} left` : "Out of stock at this store"}
-                </span>
-              </p>
-            </div>
-          ) : (
-            <div className="mt-4 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface)] p-4">
-              <p className="text-sm text-[var(--dim)]">{signedIn ? "Set your delivery city in your account to see availability at the store near you." : "Sign in and set your delivery city to see availability at the store near you."}</p>
-              <button onClick={onSetLocation} className="btn-primary rounded-full font-bold px-4 py-2 text-sm mt-2" aria-label="Set your delivery city">{signedIn ? "Set My City" : "Sign In"}</button>
-            </div>
-          )}
-
-          <div className="flex flex-wrap gap-3 mt-6">
-            {qty === 0 ? (
-              <button aria-label={`Add ${p.name} to cart`} disabled={effStock === 0} onClick={() => onQty(p.id, 1)} className="btn-primary rounded-full font-extrabold px-8 py-3.5 disabled:opacity-40">🛒 Add to Cart</button>
-            ) : (
-              <div className="flex items-center gap-2 bg-[var(--accent)] text-[var(--on-accent)] rounded-full px-2 py-1.5">
-                <button aria-label="Decrease quantity" onClick={() => onQty(p.id, qty - 1)} className="w-10 h-10 font-extrabold text-xl">−</button>
-                <span className="font-extrabold text-lg min-w-[1.5rem] text-center">{qty}</span>
-                <button aria-label="Increase quantity" onClick={() => onQty(p.id, Math.min(qty + 1, effStock))} className="w-10 h-10 font-extrabold text-xl">+</button>
-              </div>
-            )}
-            {qty > 0 && <button onClick={onCart} className="rounded-full bg-[var(--accent2)] text-white font-extrabold px-8 py-3.5">Go to Checkout →</button>}
-            <button aria-label="Toggle wishlist" onClick={() => onWish(p.id)} className="rounded-full border border-[var(--border)] font-bold px-6 py-3.5">{wishIds.has(p.id) ? "❤️ Wishlisted" : "🤍 Wishlist"}</button>
-          </div>
-          <div className="ht-trust mt-7">
-            <div className="ht-trust-item" data-no="01"><span className="ht-trust-ic" aria-hidden>🚀</span><div><b>30 min</b><span>Fast delivery</span></div></div>
-            <div className="ht-trust-item" data-no="02"><span className="ht-trust-ic" aria-hidden>🌿</span><div><b>Fresh</b><span>Quality checked</span></div></div>
-            <div className="ht-trust-item" data-no="03"><span className="ht-trust-ic" aria-hidden>↩️</span><div><b>Easy Returns</b><span>Instant refund</span></div></div>
-          </div>
-        </div>
-      </div>
+      <ProductDetailBody p={p} local={q.data?.localAvailability ?? null} qty={cartQty.get(p.id) ?? 0} wished={wishIds.has(p.id)} hasLocation={location != null}
+        onQty={(nq) => onQty(p.id, nq)} onWish={() => onWish(p.id)} onNotify={() => onNotify(p)} onCart={onCart} onSetLocation={onSetLocation} />
       {(q.data?.related ?? []).length > 0 && (
         <section className="mt-10">
           <h2 className="font-display text-xl font-extrabold">You may also like</h2>
           <div className="product-grid grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 mt-4">
             {(q.data?.related ?? []).map((r) => (
-              <ProductCard key={r.id} p={r} qty={cartQty.get(r.id) ?? 0} wished={wishIds.has(r.id)} onQty={(nq) => onQty(r.id, nq)} onWish={() => onWish(r.id)} onOpen={() => onOpen(r.id)} onNotify={() => onNotify(r)} />
+              <ProductCard key={r.id} p={r} qty={cartQty.get(r.id) ?? 0} wished={wishIds.has(r.id)} onQty={(nq) => onQty(r.id, nq)} onWish={() => onWish(r.id)} onOpen={() => onOpen(r.id)} onNotify={() => onNotify(r)} hasLocation={location != null} onSetLocation={onSetLocation} />
             ))}
           </div>
         </section>
       )}
     </div>
+  );
+}
+
+/* ── Quick View — the product detail as a slide-over drawer, not a page.
+   The grid stays visible behind it, so tapping the same product card
+   again closes it, and the scroll position is kept. ── */
+function QuickView({ id, city, location, cartQty, wishIds, onQty, onWish, onNotify, onClose, onFullDetails, onSetLocation, onCart }: {
+  id: number; city: string; location: DeliveryLocation | null; cartQty: Map<number, number>; wishIds: Set<number>;
+  onQty: (id: number, q: number) => void; onWish: (id: number) => void; onNotify: (p: Product) => void;
+  onClose: () => void; onFullDetails: (id: number) => void; onSetLocation: () => void; onCart: () => void;
+}) {
+  const q = useQuery({ queryKey: ["product", id, city], queryFn: () => api.getProduct({ id, city }) });
+  const p = q.data?.product;
+  return (
+    <Drawer title={p ? p.name : "Quick view"} sub={p ? `${p.category} · ${p.unit}` : "Loading the product…"} wide focusOnOpen onClose={onClose}>
+      {q.isPending ? (
+        <div aria-hidden="true">
+          <div className="skeleton rounded-3xl w-full aspect-[4/3]" />
+          <div className="skeleton ht-skel-line w-3/4 mt-4" />
+          <div className="skeleton ht-skel-line w-1/2 mt-2" />
+          <div className="skeleton ht-skel-line w-full mt-3" />
+          <div className="skeleton ht-skel-line w-2/3 mt-2" />
+        </div>
+      ) : !p ? (
+        <EmptyState icon="😕" title="Product not found" sub="This product is no longer available." action="Close" onAction={onClose} />
+      ) : (
+        <>
+          <ProductDetailBody p={p} local={q.data?.localAvailability ?? null} qty={cartQty.get(p.id) ?? 0} wished={wishIds.has(p.id)} hasLocation={location != null}
+            onQty={(nq) => onQty(p.id, nq)} onWish={() => onWish(p.id)} onNotify={() => onNotify(p)} onCart={onCart} onSetLocation={onSetLocation} compact />
+          <button onClick={() => onFullDetails(p.id)} className="mt-5 font-bold text-[var(--accent)] min-h-[2.75rem]" aria-label={`View full details of ${p.name}`}>View full details →</button>
+        </>
+      )}
+    </Drawer>
   );
 }
 
@@ -931,7 +1208,7 @@ function CheckoutView({ userKey, session, subtotal, onDone, onBack }: {
 
       {step === "details" && (
         <>
-          {!session && <p className="text-sm bg-[var(--surface2)] rounded-2xl px-4 py-3 mt-3">You are checking out as a guest. Create an account to save your address and see availability for your city.</p>}
+          {!session && <p className="text-sm bg-[var(--surface2)] rounded-2xl px-4 py-3 mt-3">You are checking out as a guest. Create an account to save your address and see availability for your location.</p>}
           <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-4">
             <div>
               <label htmlFor="co-name" className="font-bold text-sm">Full Name</label>
@@ -1023,6 +1300,87 @@ function CheckoutView({ userKey, session, subtotal, onDone, onBack }: {
   );
 }
 
+/* ── Delivery location (Pan India, 24 states) ─────────────── */
+// State + pincode fields, shared by the location modal and the account
+// delivery-details form. The pincode suggests a state (first-two-digit
+// prefix) — the dropdown is always the authority and can override it.
+function LocationFields(props: {
+  state: string; pincode: string;
+  onStateChange: (s: string) => void; onPincodeChange: (p: string) => void;
+  disabled?: boolean; idPrefix: string;
+}) {
+  const [suggested, setSuggested] = useState<string | null>(null);
+  const onPinChange = (v: string) => {
+    const digits = v.replace(/\D/g, "").slice(0, 6);
+    props.onPincodeChange(digits);
+    if (digits.length >= 2) {
+      const s = suggestStateForPincode(digits);
+      setSuggested(s);
+      // Auto-fill the dropdown only while it is still empty — the user can
+      // always override the suggestion (prefixes overlap across states).
+      if (s && !props.state) props.onStateChange(s);
+    } else setSuggested(null);
+  };
+  const hub = props.state ? STATES.find((s) => s.name === props.state)?.hub : null;
+  return (
+    <div className="space-y-3">
+      <div>
+        <label htmlFor={`${props.idPrefix}-state`} className="font-bold text-sm">Your State</label>
+        <select id={`${props.idPrefix}-state`} aria-label="Your state" value={props.state} disabled={props.disabled}
+          onChange={(e) => props.onStateChange(e.target.value)}
+          className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none">
+          <option value="">Select your state…</option>
+          {STATES.map((s) => <option key={s.name} value={s.name}>{s.name}</option>)}
+        </select>
+        {hub && <p className="text-xs text-[var(--dim)] mt-1.5">Nearest FreshKart store: {storeCityForHub(hub)} — your stock and prices come from there.</p>}
+      </div>
+      <div>
+        <label htmlFor={`${props.idPrefix}-pin`} className="font-bold text-sm">PIN Code</label>
+        <input id={`${props.idPrefix}-pin`} value={props.pincode} disabled={props.disabled}
+          onChange={(e) => onPinChange(e.target.value)} placeholder="e.g. 834001" inputMode="numeric" maxLength={6}
+          className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" />
+        {suggested && suggested !== props.state && (
+          <p className="text-xs text-[var(--dim)] mt-1.5">This PIN code is usually in {suggested} — pick it above or choose another state.</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* Location modal content — "Select your location", opened on first load
+   like the approved static site. */
+function LocationView({ initialState, initialPincode, onConfirm }: {
+  initialState: string; initialPincode: string;
+  onConfirm: (state: string, pincode: string) => Promise<string | null>;
+}) {
+  const [state, setState] = useState(initialState);
+  const [pincode, setPincode] = useState(initialPincode);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setErr("");
+    if (!state) return setErr("Please choose your state.");
+    if (!isValidPincode(pincode)) return setErr("Please enter a valid 6-digit PIN code.");
+    setBusy(true);
+    const e = await onConfirm(state, pincode);
+    setBusy(false);
+    if (e) setErr(e);
+  };
+  return (
+    <section className="py-6 max-w-md mx-auto">
+      <h1 className="font-display text-2xl font-extrabold">Choose your delivery location</h1>
+      <p className="text-[var(--dim)] text-sm mt-1">You will only see prices and stock for the location you pick — nothing else. We deliver across 24 states in India.</p>
+      <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-5 space-y-4">
+        <LocationFields state={state} pincode={pincode} onStateChange={setState} onPincodeChange={setPincode} disabled={busy} idPrefix="loc" />
+        {err && <p role="alert" className="text-[var(--danger)] font-semibold text-sm bg-red-50 rounded-xl px-4 py-3">{err}</p>}
+        <button onClick={submit} disabled={busy} className="btn-primary w-full rounded-full font-extrabold py-4 disabled:opacity-50" aria-label="Confirm location">
+          {busy ? "Setting your location…" : "Confirm location"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 /* ── Account (OTP login) ──────────────────── */
 function AccountView({ session, guestKey, applySession, setToast, onOrders }: {
   session: Session | null; guestKey: string | null; applySession: (s: Session | null) => void; setToast: (s: string) => void; onOrders: () => void;
@@ -1036,14 +1394,15 @@ function AccountView({ session, guestKey, applySession, setToast, onOrders }: {
   const [resendIn, setResendIn] = useState(0);
   const [expiresIn, setExpiresIn] = useState(0);
   const [addrPhone, setAddrPhone] = useState(session?.phone ?? "");
-  const [addrCity, setAddrCity] = useState(session?.city ?? "");
+  const [addrState, setAddrState] = useState(session?.state ?? "");
+  const [addrPincode, setAddrPincode] = useState(session?.pincode ?? "");
   const [addr, setAddr] = useState(session?.address ?? "");
 
   // After sign-in completes inside this same view, sync the delivery form
   // with the freshly loaded profile (the useState initializers above ran
   // while the customer was still signed out).
   useEffect(() => {
-    if (session) { setAddrPhone(session.phone); setAddrCity(session.city); setAddr(session.address); }
+    if (session) { setAddrPhone(session.phone); setAddrState(session.state ?? ""); setAddrPincode(session.pincode ?? ""); setAddr(session.address); }
   }, [session?.userId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Resend cooldown + code-expiry countdown while the code step is open.
@@ -1072,14 +1431,22 @@ function AccountView({ session, guestKey, applySession, setToast, onOrders }: {
       return r;
     },
     onSuccess: (r) => {
-      if (r.ok) { applySession({ userId: r.userId, name: r.name, email: r.email, phone: r.phone, address: r.address, city: r.city, sessionToken: r.sessionToken }); setToast(r.message); }
+      if (r.ok) { applySession({ userId: r.userId, name: r.name, email: r.email, phone: r.phone, address: r.address, city: r.city, state: r.state, pincode: r.pincode, sessionToken: r.sessionToken }); setToast(r.message); }
       else setErr(r.message);
     },
     onError: (e) => setErr(e instanceof Error ? e.message : "Verification failed. Please try again."),
   });
   const saveAddr = useMutation({
-    mutationFn: async () => { if (!session) return { ok: false }; return await api.updateProfile({ sessionToken: session.sessionToken, phone: addrPhone, address: addr, city: addrCity }); },
-    onSuccess: () => { if (session) applySession({ ...session, phone: addrPhone, address: addr, city: addrCity }); setToast("Delivery details saved"); qc.invalidateQueries(); },
+    mutationFn: async () => { if (!session) return { ok: false }; return await api.updateProfile({ sessionToken: session.sessionToken, phone: addrPhone, address: addr, state: addrState, pincode: addrPincode }); },
+    onSuccess: (r) => {
+      if (session && r.ok) {
+        const next = { ...session, phone: addrPhone, address: addr, city: (r as { city?: string }).city ?? session.city, state: (r as { state?: string }).state ?? addrState, pincode: (r as { pincode?: string }).pincode ?? addrPincode };
+        applySession(next);
+        const loc = makeLocation(next.state, next.pincode);
+        if (loc) saveLocation(loc);
+      }
+      setToast("Delivery details saved"); qc.invalidateQueries();
+    },
     onError: (e) => setToast(e instanceof Error ? e.message : "Could not save"),
   });
 
@@ -1089,7 +1456,7 @@ function AccountView({ session, guestKey, applySession, setToast, onOrders }: {
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-6 text-center">
           <div className="w-16 h-16 mx-auto rounded-full bg-[var(--surface2)] flex items-center justify-center text-3xl" aria-hidden>👤</div>
           <h1 className="font-display text-2xl font-extrabold mt-3">{session.name}</h1>
-          <p className="text-[var(--dim)] text-sm">{session.email}{session.city ? ` · 📍 ${session.city}` : ""}</p>
+          <p className="text-[var(--dim)] text-sm">{session.email}{session.state ? ` · 📍 ${session.state}${session.pincode ? ` ${session.pincode}` : ""}` : session.city ? ` · 📍 ${session.city}` : ""}</p>
           <div className="flex gap-3 justify-center mt-5">
             <button onClick={onOrders} className="btn-primary rounded-full font-bold px-6 py-3">My Orders</button>
             <button onClick={() => { applySession(null); setToast("You have been signed out. See you soon!"); }} className="rounded-full border border-[var(--border)] font-bold px-6 py-3" aria-label="Sign out">Sign Out</button>
@@ -1097,14 +1464,10 @@ function AccountView({ session, guestKey, applySession, setToast, onOrders }: {
         </div>
         <div className="bg-[var(--surface)] border border-[var(--border)] rounded-3xl p-5 mt-4 space-y-3">
           <h2 className="font-display font-extrabold">Delivery Details</h2>
-          <p className="text-xs text-[var(--dim)]">Your city decides which store fulfils your orders — you will only see availability for your own city.</p>
+          <p className="text-xs text-[var(--dim)]">Your state and PIN code decide which store fulfils your orders — you will only see availability for your own location.</p>
           <div><label htmlFor="pf-phone" className="font-bold text-sm">Mobile Number</label>
             <input id="pf-phone" {...FIELDS.updateProfile.phone} value={addrPhone} onChange={(e) => setAddrPhone(e.target.value)} placeholder="10-digit mobile number" className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
-          <div><label htmlFor="pf-city" className="font-bold text-sm">Your City</label>
-            <select id="pf-city" aria-label="Your city" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none">
-              <option value="">Select your city…</option>
-              {CITIES.map((c) => <option key={c} value={c}>{c}</option>)}
-            </select></div>
+          <LocationFields state={addrState} pincode={addrPincode} onStateChange={setAddrState} onPincodeChange={setAddrPincode} disabled={saveAddr.isPending} idPrefix="acct" />
           <div><label htmlFor="pf-address" className="font-bold text-sm">Address</label>
             <textarea id="pf-address" {...FIELDS.updateProfile.address} value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="House number, street, area, landmark, city, PIN code" rows={3} className="w-full mt-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-4 py-3 outline-none" /></div>
           <button onClick={() => saveAddr.mutate()} disabled={saveAddr.isPending} className="btn-primary rounded-full font-bold px-6 py-3 disabled:opacity-50" aria-label="Save delivery details">Save Details</button>
